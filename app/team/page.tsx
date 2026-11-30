@@ -40,7 +40,7 @@ export default function TeamPage() {
               <span className="inline-block px-2.5 py-0.5 rounded text-xs font-semibold bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200">
                 Workspace Admin
               </span>
-              <div className="text-[11px] text-slate-400 mt-1">Full Meta API Credentials Access</div>
+              <div className="text-[11px] text-slate-400 mt-1">Full Workspace &amp; WhatsApp Access</div>
             </div>
           </div>
         </div>
@@ -53,7 +53,7 @@ export default function TeamPage() {
 
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 mb-3">
             <Clock className="w-3.5 h-3.5" />
-            Coming Soon • Post Meta App Review
+            Coming Soon
           </div>
 
           <h3 className="text-xl font-bold text-slate-900 dark:text-white">
@@ -61,7 +61,7 @@ export default function TeamPage() {
           </h3>
 
           <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-lg mx-auto leading-relaxed">
-            Multi-agent ticket routing, team conversation transfers, and agent performance auditing will be available in the post-review release. Currently, all incoming chats route directly to the Live Inbox.
+            Multi-agent ticket routing, team conversation transfers, and agent performance auditing are coming soon. Currently, all incoming chats route directly to the Live Inbox.
           </p>
 
           <div className="mt-6 flex justify-center">

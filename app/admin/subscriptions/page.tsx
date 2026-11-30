@@ -1,9 +1,39 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import AdminLayout from "@/components/AdminLayout";
-import { AdminAlert, AdminBadge, AdminModal } from "@/components/admin/AdminUI";
-import { Search, RefreshCw, Sliders, Receipt } from "lucide-react";
+import {
+  AdminAlert,
+  AdminBadge,
+  AdminConfirmModal,
+  AdminEmptyState,
+  AdminModal,
+  AdminPagination,
+  AdminSkeletonRows,
+} from "@/components/admin/AdminUI";
+import { formatCurrency, majorToMinorUnits, minorToMajorUnits } from "@/lib/currency";
+import {
+  CreditCard,
+  Search,
+  RefreshCw,
+  Plus,
+  Edit3,
+  Clock,
+  History,
+  Settings2,
+  CheckCircle2,
+  Ban,
+} from "lucide-react";
+
+interface TrialInfo {
+  status: "none" | "active" | "expired" | "converted" | "ended";
+  isTrialing: boolean;
+  isExpired: boolean;
+  startedAt: string | null;
+  endsAt: string | null;
+  daysRemaining: number;
+  extendedCount: number;
+}
 
 interface SubscriptionItem {
   id: string;
@@ -11,603 +41,847 @@ interface SubscriptionItem {
   organizationName: string;
   status: string;
   planTier: string;
+  subscriptionPlanId: string | null;
   monthlyLimit: number;
   billingCycle: string;
   amountCents: number;
   currency: string;
   paymentStatus: string;
+  subscriptionStatus: string;
   paymentMethod: string;
+  discountPercent: number;
+  discountAmountPaise: number;
+  discountNotes: string | null;
   invoiceRef: string | null;
   notes: string | null;
+  currentPeriodStart: string;
   currentPeriodEnd: string;
   lastPaidAt: string | null;
+  trial: TrialInfo;
+  createdAt: string;
 }
 
-interface QuotaItem {
-  organizationId: string;
-  organizationName: string;
-  planTier: string;
-  monthlyLimit: number;
-  usedThisMonth: number;
-  remaining: number;
-  resetDate: string;
+interface PlanCatalogItem {
+  id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  currency: string;
+  monthlyPricePaise: number;
+  annualPricePaise: number;
+  messageLimit: number;
+  whatsappAccountLimit: number;
+  teamMemberLimit: number;
+  features: string[];
+  isActive: boolean;
+  isPopular: boolean;
+  sortOrder: number;
 }
 
-const PLAN_DEFAULTS: Record<string, { limit: number; priceUsd: number }> = {
-  free: { limit: 1000, priceUsd: 0 },
-  starter: { limit: 5000, priceUsd: 29 },
-  growth: { limit: 25000, priceUsd: 79 },
-  pro: { limit: 50000, priceUsd: 199 },
-  enterprise: { limit: 250000, priceUsd: 499 },
-};
-
-function formatAmount(amountCents: number, currency: string) {
-  const value = (amountCents || 0) / 100;
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currency || "USD",
-    }).format(value);
-  } catch {
-    return `${currency || "USD"} ${value.toFixed(2)}`;
-  }
+interface HistoryRow {
+  id: string;
+  eventType: string;
+  previousPlanSlug: string | null;
+  newPlanSlug: string | null;
+  billingCycle: string | null;
+  amountPaise: number;
+  discountPercent: number;
+  currency: string;
+  paymentStatus: string | null;
+  periodEnd: string | null;
+  notes: string | null;
+  actorEmail: string | null;
+  createdAt: string;
 }
+
+const PAGE_SIZE = 10;
 
 export default function AdminSubscriptionsPage() {
+  const [activeTab, setActiveTab] = useState<"subscriptions" | "plans">("subscriptions");
   const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>([]);
-  const [quotas, setQuotas] = useState<Record<string, QuotaItem>>({});
-  const [billingSchemaReady, setBillingSchemaReady] = useState(true);
+  const [plans, setPlans] = useState<PlanCatalogItem[]>([]);
+  const [defaultCurrency, setDefaultCurrency] = useState("INR");
+  const [supportedCurrencies, setSupportedCurrencies] = useState<string[]>(["INR", "USD", "EUR", "GBP"]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
 
-  // Filters
+  // Filters & Pagination
   const [search, setSearch] = useState("");
   const [planFilter, setPlanFilter] = useState("all");
+  const [trialFilter, setTrialFilter] = useState("all");
+  const [page, setPage] = useState(1);
 
-  // Manual Billing & Quota Modal
+  // Manage Subscription Modal
   const [editingSub, setEditingSub] = useState<SubscriptionItem | null>(null);
-  const [editPlan, setEditPlan] = useState("starter");
-  const [editLimit, setEditLimit] = useState<number>(5000);
-  const [editStatus, setEditStatus] = useState<"active" | "suspended">("active");
-  const [editBillingCycle, setEditBillingCycle] = useState("monthly");
-  const [editAmountMajor, setEditAmountMajor] = useState("29.00");
-  const [editCurrency, setEditCurrency] = useState("USD");
-  const [editPaymentStatus, setEditPaymentStatus] = useState("paid");
-  const [editPaymentMethod, setEditPaymentMethod] = useState("manual");
-  const [editInvoiceRef, setEditInvoiceRef] = useState("");
-  const [editPeriodEnd, setEditPeriodEnd] = useState("");
-  const [editNotes, setEditNotes] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [subPlanTier, setSubPlanTier] = useState("starter");
+  const [subMonthlyLimit, setSubMonthlyLimit] = useState(5000);
+  const [subStatus, setSubStatus] = useState<"active" | "suspended">("active");
+  const [subBillingCycle, setSubBillingCycle] = useState("monthly");
+  const [subAmountMajor, setSubAmountMajor] = useState("499");
+  const [subCurrency, setSubCurrency] = useState("INR");
+  const [subPaymentStatus, setSubPaymentStatus] = useState("pending");
+  const [subPaymentMethod, setSubPaymentMethod] = useState("manual");
+  const [subDiscountPercent, setSubDiscountPercent] = useState("0");
+  const [subDiscountMajor, setSubDiscountMajor] = useState("0");
+  const [subDiscountNotes, setSubDiscountNotes] = useState("");
+  const [subExtendDays, setSubExtendDays] = useState("0");
+  const [subInvoiceRef, setSubInvoiceRef] = useState("");
+  const [subNotes, setSubNotes] = useState("");
+  const [savingSub, setSavingSub] = useState(false);
 
-  const fetchSubscriptionsAndQuotas = useCallback(async () => {
+  // Trial Control Modal
+  const [trialTarget, setTrialTarget] = useState<SubscriptionItem | null>(null);
+  const [trialAction, setTrialAction] = useState<"extend" | "end" | "activate_paid">("extend");
+  const [trialExtendDays, setTrialExtendDays] = useState("7");
+  const [trialConvertPlan, setTrialConvertPlan] = useState("starter");
+  const [trialConvertCycle, setTrialConvertCycle] = useState<"monthly" | "annual">("monthly");
+  const [trialConvertPaymentStatus, setTrialConvertPaymentStatus] = useState<"paid" | "pending">("paid");
+  const [trialNotes, setTrialNotes] = useState("");
+  const [savingTrial, setSavingTrial] = useState(false);
+
+  // History Modal
+  const [historyTarget, setHistoryTarget] = useState<SubscriptionItem | null>(null);
+  const [historyRows, setHistoryRows] = useState<HistoryRow[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
+  // Plan CRUD Modal
+  const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [editingPlan, setEditingPlan] = useState<PlanCatalogItem | null>(null);
+  const [planSlug, setPlanSlug] = useState("");
+  const [planName, setPlanName] = useState("");
+  const [planDesc, setPlanDesc] = useState("");
+  const [planCurrency, setPlanCurrency] = useState("INR");
+  const [planMonthlyMajor, setPlanMonthlyMajor] = useState("499");
+  const [planAnnualMajor, setPlanAnnualMajor] = useState("4790");
+  const [planMsgLimit, setPlanMsgLimit] = useState("5000");
+  const [planWaLimit, setPlanWaLimit] = useState("1");
+  const [planTeamLimit, setPlanTeamLimit] = useState("3");
+  const [planFeaturesText, setPlanFeaturesText] = useState("");
+  const [planIsPopular, setPlanIsPopular] = useState(false);
+  const [savingPlan, setSavingPlan] = useState(false);
+
+  // Confirm Deactivate/Activate Plan
+  const [confirmPlanToggle, setConfirmPlanToggle] = useState<PlanCatalogItem | null>(null);
+  const [togglingPlan, setTogglingPlan] = useState(false);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
     try {
-      const params = new URLSearchParams();
-      if (search) params.set("search", search);
-      if (planFilter !== "all") params.set("plan", planFilter);
-
-      const [subRes, quotaRes] = await Promise.all([
-        fetch(`/api/admin/subscriptions?${params.toString()}`),
-        fetch("/api/admin/quotas"),
+      const [subRes, planRes] = await Promise.all([
+        fetch("/api/admin/subscriptions", { cache: "no-store" }),
+        fetch("/api/admin/plans?includeInactive=true", { cache: "no-store" }),
       ]);
+      const [subData, planData] = await Promise.all([subRes.json(), planRes.json()]);
 
-      if (!subRes.ok || !quotaRes.ok) {
-        throw new Error("Failed to load subscriptions and quota overview.");
+      if (subRes.ok && subData.success) {
+        setSubscriptions(subData.subscriptions || []);
+        if (subData.defaultCurrency) setDefaultCurrency(subData.defaultCurrency);
+      } else {
+        setError(subData.error || "Unable to load subscriptions.");
       }
 
-      const subData = await subRes.json();
-      const quotaData = await quotaRes.json();
-
-      setSubscriptions(subData.subscriptions || []);
-      setBillingSchemaReady(subData.billingSchemaReady !== false);
-
-      const qMap: Record<string, QuotaItem> = {};
-      (quotaData.quotas || []).forEach((q: QuotaItem) => {
-        qMap[q.organizationId] = q;
-      });
-      setQuotas(qMap);
-      setError(null);
-    } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : "Error loading subscriptions"
-      );
+      if (planRes.ok && planData.success) {
+        setPlans(planData.plans || []);
+        if (planData.defaultCurrency) setDefaultCurrency(planData.defaultCurrency);
+        if (Array.isArray(planData.supportedCurrencies)) {
+          setSupportedCurrencies(planData.supportedCurrencies);
+        }
+      }
+    } catch {
+      setError("Network error while loading billing and plan catalog.");
     } finally {
       setLoading(false);
     }
-  }, [search, planFilter]);
+  }, []);
 
   useEffect(() => {
     let active = true;
     Promise.resolve().then(() => {
-      if (active) fetchSubscriptionsAndQuotas();
+      if (active) loadAll();
     });
     return () => {
       active = false;
     };
-  }, [fetchSubscriptionsAndQuotas]);
+  }, [loadAll]);
 
-  const openEditModal = (sub: SubscriptionItem) => {
+  const filteredSubs = useMemo(() => {
+    return subscriptions.filter((sub) => {
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        if (
+          !sub.organizationName.toLowerCase().includes(q) &&
+          !sub.organizationId.toLowerCase().includes(q) &&
+          !(sub.invoiceRef || "").toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
+      if (planFilter !== "all" && sub.planTier.toLowerCase() !== planFilter) {
+        return false;
+      }
+      if (trialFilter === "active_trial" && !sub.trial.isTrialing) return false;
+      if (trialFilter === "expired_trial" && !sub.trial.isExpired) return false;
+      if (trialFilter === "paid" && (sub.trial.isTrialing || sub.trial.isExpired)) return false;
+      return true;
+    });
+  }, [subscriptions, search, planFilter, trialFilter]);
+
+  const paginatedSubs = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filteredSubs.slice(start, start + PAGE_SIZE);
+  }, [filteredSubs, page]);
+
+  const openManageSub = (sub: SubscriptionItem) => {
     setEditingSub(sub);
-    setEditPlan(sub.planTier);
-    setEditLimit(sub.monthlyLimit);
-    setEditStatus(sub.status === "suspended" ? "suspended" : "active");
-    setEditBillingCycle(sub.billingCycle || "monthly");
-    setEditAmountMajor(((sub.amountCents ?? 0) / 100).toFixed(2));
-    setEditCurrency(sub.currency || "USD");
-    setEditPaymentStatus(sub.paymentStatus || "paid");
-    setEditPaymentMethod(sub.paymentMethod || "manual");
-    setEditInvoiceRef(sub.invoiceRef || "");
-    setEditPeriodEnd(
-      sub.currentPeriodEnd
-        ? new Date(sub.currentPeriodEnd).toISOString().slice(0, 10)
-        : ""
-    );
-    setEditNotes(sub.notes || "");
+    setSubPlanTier(sub.planTier || "starter");
+    setSubMonthlyLimit(sub.monthlyLimit);
+    setSubStatus(sub.status === "suspended" ? "suspended" : "active");
+    setSubBillingCycle(sub.billingCycle || "monthly");
+    setSubAmountMajor(String(minorToMajorUnits(sub.amountCents)));
+    setSubCurrency(sub.currency || defaultCurrency);
+    setSubPaymentStatus(sub.paymentStatus || "pending");
+    setSubPaymentMethod(sub.paymentMethod || "manual");
+    setSubDiscountPercent(String(sub.discountPercent || 0));
+    setSubDiscountMajor(String(minorToMajorUnits(sub.discountAmountPaise || 0)));
+    setSubDiscountNotes(sub.discountNotes || "");
+    setSubExtendDays("0");
+    setSubInvoiceRef(sub.invoiceRef || "");
+    setSubNotes(sub.notes || "");
   };
 
-  const handleSaveManualBilling = async (e: React.FormEvent) => {
+  const handlePlanSelectionInSubModal = (slug: string) => {
+    setSubPlanTier(slug);
+    const matched = plans.find((p) => p.slug === slug);
+    if (matched) {
+      setSubMonthlyLimit(matched.messageLimit);
+      setSubCurrency(matched.currency);
+      const baseMinor =
+        subBillingCycle === "annual" ? matched.annualPricePaise : matched.monthlyPricePaise;
+      setSubAmountMajor(String(minorToMajorUnits(baseMinor)));
+    }
+  };
+
+  const handleSaveSubscription = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingSub) return;
-
-    setSaving(true);
+    setSavingSub(true);
     setError(null);
-    setSuccessMsg(null);
     try {
-      const parsedAmount = Number.parseFloat(editAmountMajor);
-      const amountCents = Number.isFinite(parsedAmount)
-        ? Math.max(0, Math.round(parsedAmount * 100))
-        : 0;
-
-      const res = await fetch(
-        `/api/admin/subscriptions/${editingSub.organizationId}`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            planTier: editPlan,
-            monthlyLimit: Number(editLimit),
-            status: editStatus,
-            billingCycle: editBillingCycle,
-            amountCents,
-            currency: editCurrency.trim().toUpperCase() || "USD",
-            paymentStatus: editPaymentStatus,
-            paymentMethod: editPaymentMethod,
-            invoiceRef: editInvoiceRef.trim() || null,
-            currentPeriodEnd: editPeriodEnd
-              ? new Date(`${editPeriodEnd}T23:59:59.000Z`).toISOString()
-              : null,
-            notes: editNotes.trim() || null,
-          }),
-        }
-      );
-
+      const matchedPlan = plans.find((p) => p.slug === subPlanTier);
+      const res = await fetch(`/api/admin/subscriptions/${editingSub.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          planTier: subPlanTier,
+          subscriptionPlanId: matchedPlan?.id || null,
+          monthlyLimit: Number(subMonthlyLimit),
+          status: subStatus,
+          billingCycle: subBillingCycle,
+          amountCents: majorToMinorUnits(Number(subAmountMajor) || 0),
+          currency: subCurrency,
+          paymentStatus: subPaymentStatus,
+          paymentMethod: subPaymentMethod,
+          discountPercent: Number(subDiscountPercent) || 0,
+          discountAmountPaise: majorToMinorUnits(Number(subDiscountMajor) || 0),
+          discountNotes: subDiscountNotes || null,
+          extendDays: Number(subExtendDays) > 0 ? Number(subExtendDays) : undefined,
+          invoiceRef: subInvoiceRef || null,
+          notes: subNotes || null,
+        }),
+      });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Failed to update billing and quota.");
+        setError(data.error || "Failed to update subscription.");
+      } else {
+        setSuccess(data.message || "Subscription updated.");
+        setEditingSub(null);
+        await loadAll();
       }
-
-      setSuccessMsg(
-        data.message ||
-          `Billing and quota updated for "${editingSub.organizationName}".`
-      );
-      setEditingSub(null);
-      fetchSubscriptionsAndQuotas();
-    } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : "Error saving subscription changes"
-      );
+    } catch {
+      setError("Network error while updating subscription.");
     } finally {
-      setSaving(false);
+      setSavingSub(false);
     }
   };
 
-  const paymentTone = (status: string) => {
-    switch ((status || "").toLowerCase()) {
-      case "paid":
-      case "waived":
-        return "emerald" as const;
-      case "pending":
-      case "trial":
-        return "amber" as const;
-      case "overdue":
-        return "rose" as const;
-      default:
-        return "slate" as const;
+  const openTrialModal = (sub: SubscriptionItem) => {
+    setTrialTarget(sub);
+    setTrialAction(sub.trial.isExpired ? "activate_paid" : "extend");
+    setTrialExtendDays("7");
+    setTrialConvertPlan(sub.planTier || "starter");
+    setTrialConvertCycle("monthly");
+    setTrialConvertPaymentStatus("paid");
+    setTrialNotes("");
+  };
+
+  const handleTrialSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!trialTarget) return;
+    setSavingTrial(true);
+    setError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        action: trialAction,
+        notes: trialNotes || null,
+      };
+      if (trialAction === "extend") {
+        payload.additionalDays = Number(trialExtendDays) || 7;
+      } else if (trialAction === "activate_paid") {
+        payload.planSlug = trialConvertPlan;
+        payload.billingCycle = trialConvertCycle;
+        payload.paymentStatus = trialConvertPaymentStatus;
+      }
+
+      const res = await fetch(`/api/admin/trials/${trialTarget.organizationId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error || "Unable to apply trial action.");
+      } else {
+        setSuccess(data.message || "Trial updated successfully.");
+        setTrialTarget(null);
+        await loadAll();
+      }
+    } catch {
+      setError("Network error while updating trial.");
+    } finally {
+      setSavingTrial(false);
     }
+  };
+
+  const openHistoryModal = async (sub: SubscriptionItem) => {
+    setHistoryTarget(sub);
+    setHistoryRows([]);
+    setLoadingHistory(true);
+    try {
+      const res = await fetch(`/api/admin/subscriptions/${sub.organizationId}`, {
+        cache: "no-store",
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setHistoryRows(data.history || []);
+      }
+    } catch {
+      setHistoryRows([]);
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const openCreatePlanModal = () => {
+    setEditingPlan(null);
+    setPlanSlug("");
+    setPlanName("");
+    setPlanDesc("");
+    setPlanCurrency(defaultCurrency);
+    setPlanMonthlyMajor("999");
+    setPlanAnnualMajor("9590");
+    setPlanMsgLimit("25000");
+    setPlanWaLimit("3");
+    setPlanTeamLimit("10");
+    setPlanFeaturesText("Shared team inbox\nApproved Meta templates\nCampaign broadcasts");
+    setPlanIsPopular(false);
+    setPlanModalOpen(true);
+  };
+
+  const openEditPlanModal = (plan: PlanCatalogItem) => {
+    setEditingPlan(plan);
+    setPlanSlug(plan.slug);
+    setPlanName(plan.name);
+    setPlanDesc(plan.description || "");
+    setPlanCurrency(plan.currency || "INR");
+    setPlanMonthlyMajor(String(minorToMajorUnits(plan.monthlyPricePaise)));
+    setPlanAnnualMajor(String(minorToMajorUnits(plan.annualPricePaise)));
+    setPlanMsgLimit(String(plan.messageLimit));
+    setPlanWaLimit(String(plan.whatsappAccountLimit));
+    setPlanTeamLimit(String(plan.teamMemberLimit));
+    setPlanFeaturesText(plan.features.join("\n"));
+    setPlanIsPopular(plan.isPopular);
+    setPlanModalOpen(true);
+  };
+
+  const handleSavePlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPlan(true);
+    setError(null);
+    try {
+      const url = editingPlan ? `/api/admin/plans/${editingPlan.id}` : "/api/admin/plans";
+      const method = editingPlan ? "PUT" : "POST";
+      const res = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          slug: planSlug,
+          name: planName,
+          description: planDesc || null,
+          currency: planCurrency,
+          monthlyPricePaise: majorToMinorUnits(Number(planMonthlyMajor) || 0),
+          annualPricePaise: majorToMinorUnits(Number(planAnnualMajor) || 0),
+          messageLimit: Number(planMsgLimit) || 5000,
+          whatsappAccountLimit: Number(planWaLimit) || 1,
+          teamMemberLimit: Number(planTeamLimit) || 3,
+          features: planFeaturesText
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean),
+          isPopular: planIsPopular,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error || "Unable to save subscription plan.");
+      } else {
+        setSuccess(data.message || "Subscription plan saved.");
+        setPlanModalOpen(false);
+        await loadAll();
+      }
+    } catch {
+      setError("Network error while saving plan.");
+    } finally {
+      setSavingPlan(false);
+    }
+  };
+
+  const handleConfirmTogglePlan = async () => {
+    if (!confirmPlanToggle) return;
+    setTogglingPlan(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/admin/plans/${confirmPlanToggle.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isActive: !confirmPlanToggle.isActive }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error || "Unable to toggle plan status.");
+      } else {
+        setSuccess(data.message || "Plan status updated.");
+        setConfirmPlanToggle(null);
+        await loadAll();
+      }
+    } catch {
+      setError("Network error while updating plan status.");
+    } finally {
+      setTogglingPlan(false);
+    }
+  };
+
+  const handleDefaultCurrencyChange = async (nextCurrency: string) => {
+    setError(null);
+    try {
+      const res = await fetch("/api/admin/plans", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set_default_currency", currency: nextCurrency }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setDefaultCurrency(data.defaultCurrency);
+        setSuccess(data.message);
+      } else {
+        setError(data.error || "Unable to update default platform currency.");
+      }
+    } catch {
+      setError("Network error while saving default platform currency.");
+    }
+  };
+
+  const renderTrialBadge = (trial: TrialInfo) => {
+    if (trial.isTrialing) {
+      return (
+        <AdminBadge tone={trial.daysRemaining <= 1 ? "rose" : trial.daysRemaining <= 3 ? "amber" : "orange"}>
+          Trial: {trial.daysRemaining}d left
+        </AdminBadge>
+      );
+    }
+    if (trial.isExpired) {
+      return <AdminBadge tone="rose">Trial Expired</AdminBadge>;
+    }
+    if (trial.status === "converted") {
+      return <AdminBadge tone="emerald">Converted</AdminBadge>;
+    }
+    return <AdminBadge tone="slate">Standard</AdminBadge>;
   };
 
   return (
     <AdminLayout
-      title="Manual Billing, Plans & Quotas"
-      subtitle="Manage tenant subscriptions, custom monthly quotas, invoices, and payment statuses directly without a payment gateway"
-    >
-      {error && (
-        <AdminAlert
-          variant="error"
-          message={error}
-          onDismiss={() => setError(null)}
-        />
-      )}
-      {successMsg && (
-        <AdminAlert
-          variant="success"
-          message={successMsg}
-          onDismiss={() => setSuccessMsg(null)}
-        />
-      )}
-
-      {!billingSchemaReady && (
-        <AdminAlert
-          variant="warning"
-          message="TenantBilling table is not yet present in PostgreSQL. Plan and quota overrides still persist to Organization; run the additive billing migration to persist invoice refs, amounts, and notes."
-        />
-      )}
-
-      {/* Plan Tier Catalog Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-        {[
-          { name: "Free", limit: "1,000", price: "$0/mo", desc: "Evaluation & pilot" },
-          { name: "Starter", limit: "5,000", price: "$29/mo", desc: "Small teams" },
-          { name: "Growth", limit: "25,000", price: "$79/mo", desc: "Growing broadcasts" },
-          { name: "Pro", limit: "50,000", price: "$199/mo", desc: "High-volume support" },
-          { name: "Enterprise", limit: "250,000", price: "$499/mo", desc: "Dedicated fleet" },
-        ].map((plan) => (
-          <div
-            key={plan.name}
-            className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1 text-xs"
+      title="Billing, Trials & Subscription Plans"
+      subtitle="Manage INR subscription plans, 7-day tenant trials, discounts, renewals, and billing history"
+      action={
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={loadAll}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            <div className="flex items-center justify-between gap-1">
-              <span className="font-bold text-slate-200">{plan.name}</span>
-              <span className="font-mono text-emerald-400 font-bold text-[11px]">
-                {plan.price}
-              </span>
-            </div>
-            <div className="text-slate-300 font-mono text-[11px] font-semibold">
-              {plan.limit} msgs/mo
-            </div>
-            <div className="text-[10px] text-slate-500">{plan.desc}</div>
-          </div>
-        ))}
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-orange-600" : ""}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("plans");
+              openCreatePlanModal();
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-700 text-white cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New Plan
+          </button>
+        </div>
+      }
+    >
+      {error && <AdminAlert variant="error" message={error} onDismiss={() => setError(null)} />}
+      {success && <AdminAlert variant="success" message={success} onDismiss={() => setSuccess(null)} />}
+
+      {/* Tab Navigation */}
+      <div className="flex items-center justify-between flex-wrap gap-3 border-b border-slate-200">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab("subscriptions")}
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+              activeTab === "subscriptions"
+                ? "border-orange-600 text-orange-700"
+                : "border-transparent text-slate-500 hover:text-slate-900"
+            }`}
+          >
+            Tenant Subscriptions & Trials ({subscriptions.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("plans")}
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+              activeTab === "plans"
+                ? "border-orange-600 text-orange-700"
+                : "border-transparent text-slate-500 hover:text-slate-900"
+            }`}
+          >
+            Plan Catalog & Currency ({plans.length})
+          </button>
+        </div>
       </div>
 
-      {/* Filter and Search Bar */}
-      <div className="flex flex-col lg:flex-row gap-3">
-        <div className="flex-1 flex gap-2">
-          <div className="relative flex-1 min-w-0">
-            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by organization name or ID..."
-              className="w-full pl-9 pr-3 py-2.5 rounded-xl text-xs bg-slate-900 border border-slate-800 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500"
+      {activeTab === "subscriptions" ? (
+        <div className="space-y-4">
+          {/* Search & Filters */}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Search organization, ID, or invoice reference..."
+                className="w-full pl-9 pr-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-600"
+              />
+            </div>
+
+            <select
+              value={planFilter}
+              onChange={(e) => {
+                setPlanFilter(e.target.value);
+                setPage(1);
+              }}
+              className="px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-700"
+            >
+              <option value="all">All Plans</option>
+              {plans.map((p) => (
+                <option key={p.slug} value={p.slug}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={trialFilter}
+              onChange={(e) => {
+                setTrialFilter(e.target.value);
+                setPage(1);
+              }}
+              className="px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-700"
+            >
+              <option value="all">All Trial States</option>
+              <option value="active_trial">Active 7-Day Trial</option>
+              <option value="expired_trial">Expired Trial</option>
+              <option value="paid">Paid / Standard</option>
+            </select>
+          </div>
+
+          {/* Subscriptions Table */}
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            {loading ? (
+              <AdminSkeletonRows rows={6} />
+            ) : paginatedSubs.length === 0 ? (
+              <AdminEmptyState
+                icon={<CreditCard className="w-5 h-5" />}
+                title="No matching tenant subscriptions"
+                description="Adjust your search query or filters to view other workspaces."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <th className="py-3 px-4">Organization</th>
+                      <th className="py-3 px-4">Plan & Quota</th>
+                      <th className="py-3 px-4">Trial Status</th>
+                      <th className="py-3 px-4">Billing Amount</th>
+                      <th className="py-3 px-4">Payment / Renewal</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {paginatedSubs.map((sub) => (
+                      <tr key={sub.id} className="hover:bg-slate-50/60 transition-colors">
+                        <td className="py-3.5 px-4">
+                          <div className="font-semibold text-slate-900">{sub.organizationName}</div>
+                          <div className="text-[11px] text-slate-400 font-mono">{sub.organizationId}</div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="font-semibold text-slate-900 capitalize">{sub.planTier}</div>
+                          <div className="text-[11px] text-slate-500 tabular-nums">
+                            {sub.monthlyLimit.toLocaleString("en-IN")} msgs/mo
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 space-y-1">
+                          <div>{renderTrialBadge(sub.trial)}</div>
+                          {sub.trial.endsAt && (sub.trial.isTrialing || sub.trial.isExpired) && (
+                            <div className="text-[11px] text-slate-500 tabular-nums">
+                              {sub.trial.isExpired ? "Ended" : "Ends"}{" "}
+                              {new Date(sub.trial.endsAt).toLocaleDateString("en-IN", {
+                                day: "numeric",
+                                month: "short",
+                              })}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 tabular-nums">
+                          <div className="font-bold text-slate-900">
+                            {formatCurrency(sub.amountCents, sub.currency)}
+                          </div>
+                          <div className="text-[11px] text-slate-500 capitalize">
+                            {sub.billingCycle} · {sub.currency}
+                            {sub.discountPercent > 0 ? ` (${sub.discountPercent}% off)` : ""}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="flex items-center gap-1.5">
+                            <AdminBadge
+                              tone={
+                                sub.paymentStatus === "paid"
+                                  ? "emerald"
+                                  : sub.paymentStatus === "overdue"
+                                  ? "rose"
+                                  : sub.paymentStatus === "trial"
+                                  ? "orange"
+                                  : "amber"
+                              }
+                            >
+                              {sub.paymentStatus}
+                            </AdminBadge>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                            Period end:{" "}
+                            {new Date(sub.currentPeriodEnd).toLocaleDateString("en-IN", {
+                              day: "numeric",
+                              month: "short",
+                              year: "numeric",
+                            })}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openManageSub(sub)}
+                              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:border-orange-300 hover:text-orange-700 cursor-pointer"
+                            >
+                              Manage
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openTrialModal(sub)}
+                              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-orange-50 border border-orange-200 text-orange-700 hover:bg-orange-100 cursor-pointer inline-flex items-center gap-1"
+                            >
+                              <Clock className="w-3 h-3" />
+                              Trial
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openHistoryModal(sub)}
+                              className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+                              title="Subscription History"
+                            >
+                              <History className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <AdminPagination
+              page={page}
+              pageSize={PAGE_SIZE}
+              total={filteredSubs.length}
+              onPageChange={setPage}
             />
           </div>
-          <button
-            type="button"
-            onClick={fetchSubscriptionsAndQuotas}
-            className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 shrink-0"
-          >
-            Search
-          </button>
         </div>
-
-        <div className="flex gap-2">
-          <select
-            value={planFilter}
-            onChange={(e) => setPlanFilter(e.target.value)}
-            className="flex-1 sm:flex-none px-3 py-2.5 rounded-xl text-xs bg-slate-900 border border-slate-800 text-slate-200 focus:outline-none focus:border-amber-500"
-          >
-            <option value="all">All Plans</option>
-            <option value="free">Free</option>
-            <option value="starter">Starter</option>
-            <option value="growth">Growth</option>
-            <option value="pro">Pro</option>
-            <option value="enterprise">Enterprise</option>
-          </select>
-
-          <button
-            type="button"
-            onClick={fetchSubscriptionsAndQuotas}
-            className="p-2.5 rounded-xl text-slate-400 hover:text-white bg-slate-900 border border-slate-800 shrink-0"
-            title="Refresh"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
-          </button>
-        </div>
-      </div>
-
-      {/* Mobile Card View */}
-      <div className="md:hidden space-y-3">
-        {loading && subscriptions.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500 bg-slate-900/80 border border-slate-800 rounded-2xl">
-            Loading billing and quota metrics...
+      ) : (
+        /* Plan Catalog & Currency Tab */
+        <div className="space-y-5">
+          <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                <Settings2 className="w-3.5 h-3.5 text-orange-600" />
+                Default Platform Billing Currency
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Applies to newly created plans, trials, and subscriptions. Historical records preserve their explicit currency.
+              </p>
+            </div>
+            <select
+              value={defaultCurrency}
+              onChange={(e) => handleDefaultCurrencyChange(e.target.value)}
+              className="px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-300 text-slate-900 self-start sm:self-auto"
+            >
+              {supportedCurrencies.map((c) => (
+                <option key={c} value={c}>
+                  {c} {c === "INR" ? "(₹ Indian Rupee)" : ""}
+                </option>
+              ))}
+            </select>
           </div>
-        ) : subscriptions.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500 bg-slate-900/80 border border-slate-800 rounded-2xl">
-            No subscriptions found.
-          </div>
-        ) : (
-          subscriptions.map((sub) => {
-            const quotaInfo = quotas[sub.organizationId];
-            const used = quotaInfo?.usedThisMonth ?? 0;
-            const limit = sub.monthlyLimit;
-            const pct =
-              limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
 
-            return (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+            {plans.map((plan) => (
               <div
-                key={sub.id}
-                className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3"
+                key={plan.id}
+                className={`p-5 rounded-xl border bg-white flex flex-col justify-between space-y-4 ${
+                  plan.isActive ? "border-slate-200" : "border-slate-200 opacity-65 bg-slate-50"
+                }`}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-bold text-sm text-white break-words">
-                      {sub.organizationName}
+                <div className="space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h4 className="font-bold text-sm text-slate-900">{plan.name}</h4>
+                      <span className="text-[11px] font-mono text-slate-400">{plan.slug}</span>
                     </div>
-                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                      {formatAmount(sub.amountCents, sub.currency)} /{" "}
-                      {sub.billingCycle}
-                    </div>
-                  </div>
-                  <div className="flex flex-col items-end gap-1">
-                    <AdminBadge tone="indigo">{sub.planTier}</AdminBadge>
-                    <AdminBadge tone={paymentTone(sub.paymentStatus)}>
-                      {sub.paymentStatus}
+                    <AdminBadge tone={plan.isActive ? "emerald" : "slate"}>
+                      {plan.isActive ? "Active" : "Inactive"}
                     </AdminBadge>
                   </div>
+
+                  {plan.description && (
+                    <p className="text-xs text-slate-500 leading-relaxed">{plan.description}</p>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-100 space-y-1 tabular-nums">
+                    <div className="text-xl font-bold text-slate-900">
+                      {formatCurrency(plan.monthlyPricePaise, plan.currency)}
+                      <span className="text-xs font-normal text-slate-500">/mo</span>
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      Annual: {formatCurrency(plan.annualPricePaise, plan.currency)}/yr
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-100 space-y-1 text-xs text-slate-600 tabular-nums">
+                    <div>{plan.messageLimit.toLocaleString("en-IN")} messages / mo</div>
+                    <div>{plan.whatsappAccountLimit} WhatsApp numbers</div>
+                    <div>{plan.teamMemberLimit} team members</div>
+                  </div>
                 </div>
 
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-300 font-mono">
-                      {used.toLocaleString()} / {limit.toLocaleString()} msgs
-                    </span>
-                    <span className="font-semibold text-slate-300">{pct}%</span>
-                  </div>
-                  <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full ${
-                        used >= limit
-                          ? "bg-rose-500"
-                          : pct >= 80
-                          ? "bg-amber-500"
-                          : "bg-emerald-500"
-                      }`}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
+                <div className="flex items-center gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => openEditPlanModal(plan)}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmPlanToggle(plan)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer inline-flex items-center gap-1 ${
+                      plan.isActive
+                        ? "border-rose-200 text-rose-700 bg-rose-50 hover:bg-rose-100"
+                        : "border-emerald-200 text-emerald-700 bg-emerald-50 hover:bg-emerald-100"
+                    }`}
+                  >
+                    {plan.isActive ? <Ban className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                    {plan.isActive ? "Deactivate" : "Activate"}
+                  </button>
                 </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                  <span>
-                    Method:{" "}
-                    <span className="text-slate-200 capitalize">
-                      {sub.paymentMethod.replace("_", " ")}
-                    </span>
-                  </span>
-                  <span>
-                    Due: {new Date(sub.currentPeriodEnd).toLocaleDateString()}
-                  </span>
-                </div>
-
-                {sub.invoiceRef && (
-                  <div className="text-[10px] font-mono text-slate-400">
-                    Invoice: {sub.invoiceRef}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => openEditModal(sub)}
-                  className="w-full py-2.5 px-3 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 inline-flex items-center justify-center gap-1.5"
-                >
-                  <Sliders className="w-3.5 h-3.5" />
-                  <span>Edit Billing & Quota</span>
-                </button>
               </div>
-            );
-          })
-        )}
-      </div>
-
-      {/* Desktop Table View */}
-      <div className="hidden md:block bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-950/60 border-b border-slate-800 text-slate-400 font-semibold uppercase tracking-wider text-[10px]">
-              <tr>
-                <th className="p-4">Organization</th>
-                <th className="p-4">Plan & Rate</th>
-                <th className="p-4">Monthly Usage & Quota</th>
-                <th className="p-4">Renewal / Invoice</th>
-                <th className="p-4">Payment</th>
-                <th className="p-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60 text-slate-300">
-              {loading && subscriptions.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="p-8 text-center text-slate-500">
-                    Loading subscription and quota metrics...
-                  </td>
-                </tr>
-              ) : subscriptions.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="p-8 text-center text-slate-500">
-                    No subscriptions found.
-                  </td>
-                </tr>
-              ) : (
-                subscriptions.map((sub) => {
-                  const quotaInfo = quotas[sub.organizationId];
-                  const used = quotaInfo?.usedThisMonth ?? 0;
-                  const limit = sub.monthlyLimit;
-                  const pct =
-                    limit > 0
-                      ? Math.min(100, Math.round((used / limit) * 100))
-                      : 0;
-                  const isNearQuota = pct >= 80;
-                  const isExceeded = used >= limit;
-
-                  return (
-                    <tr
-                      key={sub.id}
-                      className="hover:bg-slate-800/30 transition-colors"
-                    >
-                      <td className="p-4">
-                        <div className="font-semibold text-white">
-                          {sub.organizationName}
-                        </div>
-                        <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                          {sub.organizationId}
-                        </div>
-                      </td>
-
-                      <td className="p-4">
-                        <AdminBadge tone="indigo">{sub.planTier}</AdminBadge>
-                        <div className="text-[11px] font-mono text-slate-300 mt-1">
-                          {formatAmount(sub.amountCents, sub.currency)}{" "}
-                          <span className="text-slate-500">
-                            / {sub.billingCycle}
-                          </span>
-                        </div>
-                      </td>
-
-                      <td className="p-4 min-w-[200px]">
-                        <div className="flex items-center justify-between text-[11px] mb-1">
-                          <span className="text-slate-300 font-mono">
-                            {used.toLocaleString()} / {limit.toLocaleString()}{" "}
-                            msgs
-                          </span>
-                          <span
-                            className={`font-semibold ${
-                              isExceeded
-                                ? "text-rose-400"
-                                : isNearQuota
-                                ? "text-amber-400"
-                                : "text-emerald-400"
-                            }`}
-                          >
-                            {pct}%
-                          </span>
-                        </div>
-                        <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                          <div
-                            className={`h-full transition-all ${
-                              isExceeded
-                                ? "bg-rose-500"
-                                : isNearQuota
-                                ? "bg-amber-500"
-                                : "bg-emerald-500"
-                            }`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </td>
-
-                      <td className="p-4 text-slate-400 text-[11px]">
-                        <div>
-                          {new Date(sub.currentPeriodEnd).toLocaleDateString()}
-                        </div>
-                        {sub.invoiceRef && (
-                          <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                            {sub.invoiceRef}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="p-4">
-                        <AdminBadge tone={paymentTone(sub.paymentStatus)}>
-                          {sub.paymentStatus}
-                        </AdminBadge>
-                        <div className="text-[10px] text-slate-500 mt-1 capitalize">
-                          {sub.paymentMethod.replace("_", " ")}
-                        </div>
-                      </td>
-
-                      <td className="p-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(sub)}
-                          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 transition-colors inline-flex items-center gap-1.5"
-                        >
-                          <Sliders className="w-3 h-3" />
-                          <span>Manage Billing</span>
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Manual Billing & Quota Modal */}
+      {/* Manage Subscription Modal */}
       <AdminModal
         open={Boolean(editingSub)}
         onClose={() => setEditingSub(null)}
-        title="Manual Billing, Plan & Quota"
-        subtitle={editingSub?.organizationName}
-        icon={<Receipt className="w-5 h-5 text-amber-400" />}
-        maxWidth="max-w-lg"
+        title={`Manage Subscription: ${editingSub?.organizationName || ""}`}
+        subtitle="Update plan tier, INR billing rate, discounts, period extensions, and payment status"
+        maxWidth="max-w-xl"
       >
-        <form onSubmit={handleSaveManualBilling} className="space-y-4">
+        <form onSubmit={handleSaveSubscription} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Plan Tier
-              </label>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Plan</label>
               <select
-                value={editPlan}
-                onChange={(e) => {
-                  const nextPlan = e.target.value;
-                  setEditPlan(nextPlan);
-                  const defaults = PLAN_DEFAULTS[nextPlan];
-                  if (defaults) {
-                    setEditLimit(defaults.limit);
-                    setEditAmountMajor(defaults.priceUsd.toFixed(2));
-                  }
-                }}
-                className="w-full px-3 py-2.5 rounded-xl text-xs bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
+                value={subPlanTier}
+                onChange={(e) => handlePlanSelectionInSubModal(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
               >
-                <option value="free">Free Tier</option>
-                <option value="starter">Starter</option>
-                <option value="growth">Growth</option>
-                <option value="pro">Pro</option>
-                <option value="enterprise">Enterprise</option>
+                {plans.map((p) => (
+                  <option key={p.slug} value={p.slug}>
+                    {p.name} ({formatCurrency(p.monthlyPricePaise, p.currency)}/mo)
+                  </option>
+                ))}
+                <option value="free">Legacy Free</option>
               </select>
             </div>
-
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Monthly Quota Override
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Monthly Message Limit
               </label>
               <input
                 type="number"
-                required
                 min={0}
-                step={500}
-                value={editLimit}
-                onChange={(e) =>
-                  setEditLimit(parseInt(e.target.value, 10) || 0)
-                }
-                className="w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
+                value={subMonthlyLimit}
+                onChange={(e) => setSubMonthlyLimit(Number(e.target.value))}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
               />
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Billing Cycle
-              </label>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Billing Cycle</label>
               <select
-                value={editBillingCycle}
-                onChange={(e) => setEditBillingCycle(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-xl text-xs bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
+                value={subBillingCycle}
+                onChange={(e) => setSubBillingCycle(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
               >
                 <option value="monthly">Monthly</option>
                 <option value="quarterly">Quarterly</option>
@@ -615,148 +889,514 @@ export default function AdminSubscriptionsPage() {
                 <option value="custom">Custom</option>
               </select>
             </div>
-
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Amount
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Amount ({subCurrency})
               </label>
               <input
                 type="number"
-                min={0}
                 step="0.01"
-                value={editAmountMajor}
-                onChange={(e) => setEditAmountMajor(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
+                min={0}
+                value={subAmountMajor}
+                onChange={(e) => setSubAmountMajor(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
               />
             </div>
-
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Currency
-              </label>
-              <input
-                type="text"
-                maxLength={6}
-                value={editCurrency}
-                onChange={(e) => setEditCurrency(e.target.value.toUpperCase())}
-                placeholder="USD"
-                className="w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Payment Status
-              </label>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Currency</label>
               <select
-                value={editPaymentStatus}
-                onChange={(e) => setEditPaymentStatus(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-xl text-xs bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
+                value={subCurrency}
+                onChange={(e) => setSubCurrency(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
               >
-                <option value="paid">Paid</option>
-                <option value="pending">Pending</option>
-                <option value="overdue">Overdue</option>
-                <option value="trial">Trial</option>
-                <option value="waived">Waived / Comp</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Payment Method
-              </label>
-              <select
-                value={editPaymentMethod}
-                onChange={(e) => setEditPaymentMethod(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-xl text-xs bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
-              >
-                <option value="manual">Manual</option>
-                <option value="bank_transfer">Bank Transfer</option>
-                <option value="invoice">Invoice</option>
-                <option value="cash">Cash</option>
-                <option value="complimentary">Complimentary</option>
+                {supportedCurrencies.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Account Status
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Discount (%)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={subDiscountPercent}
+                onChange={(e) => setSubDiscountPercent(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Flat Discount ({subCurrency})
               </label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={subDiscountMajor}
+                onChange={(e) => setSubDiscountMajor(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Extend Period (Days)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={1095}
+                value={subExtendDays}
+                onChange={(e) => setSubExtendDays(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Payment Status</label>
               <select
-                value={editStatus}
-                onChange={(e) =>
-                  setEditStatus(
-                    e.target.value === "suspended" ? "suspended" : "active"
-                  )
-                }
-                className="w-full px-3 py-2.5 rounded-xl text-xs bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
+                value={subPaymentStatus}
+                onChange={(e) => setSubPaymentStatus(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+              >
+                <option value="paid">Paid (Confirmed)</option>
+                <option value="pending">Pending</option>
+                <option value="overdue">Overdue</option>
+                <option value="trial">Trial</option>
+                <option value="waived">Waived</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Workspace Status</label>
+              <select
+                value={subStatus}
+                onChange={(e) => setSubStatus(e.target.value as "active" | "suspended")}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
               >
                 <option value="active">Active</option>
                 <option value="suspended">Suspended</option>
               </select>
             </div>
-
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Invoice Reference
-              </label>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Invoice Reference</label>
               <input
                 type="text"
-                value={editInvoiceRef}
-                onChange={(e) => setEditInvoiceRef(e.target.value)}
+                value={subInvoiceRef}
+                onChange={(e) => setSubInvoiceRef(e.target.value)}
                 placeholder="INV-2026-001"
-                className="w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-950 border border-slate-800 text-white placeholder-slate-600 focus:outline-none focus:border-amber-500"
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
               />
             </div>
+          </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="text-xs font-medium text-slate-300 block mb-1">
-                Period End Date
-              </label>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Discount Notes</label>
               <input
-                type="date"
-                value={editPeriodEnd}
-                onChange={(e) => setEditPeriodEnd(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
+                type="text"
+                value={subDiscountNotes}
+                onChange={(e) => setSubDiscountNotes(e.target.value)}
+                placeholder="e.g. Launch partner 20% discount"
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Internal Notes</label>
+              <input
+                type="text"
+                value={subNotes}
+                onChange={(e) => setSubNotes(e.target.value)}
+                placeholder="UPI / NEFT receipt or approval notes"
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
               />
             </div>
           </div>
 
-          <div>
-            <label className="text-xs font-medium text-slate-300 block mb-1">
-              Internal Billing Notes
-            </label>
-            <textarea
-              rows={2}
-              value={editNotes}
-              onChange={(e) => setEditNotes(e.target.value)}
-              placeholder="Optional payment receipt notes, bank transfer reference, or custom agreement..."
-              className="w-full px-3 py-2.5 rounded-xl text-xs bg-slate-950 border border-slate-800 text-white placeholder-slate-600 focus:outline-none focus:border-amber-500"
-            />
-          </div>
-
-          <div className="pt-2 flex flex-col-reverse sm:flex-row justify-end gap-2">
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
             <button
               type="button"
               onClick={() => setEditingSub(null)}
-              className="px-4 py-2.5 rounded-xl text-xs font-medium bg-slate-800 text-slate-300 hover:bg-slate-700"
+              className="px-4 py-2 rounded-lg text-xs font-semibold border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={saving}
-              className="px-4 py-2.5 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 disabled:opacity-50"
+              disabled={savingSub}
+              className="px-4 py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-700 text-white cursor-pointer disabled:opacity-50"
             >
-              {saving ? "Saving..." : "Save Billing & Quota"}
+              {savingSub ? "Saving..." : "Save Subscription"}
             </button>
           </div>
         </form>
       </AdminModal>
+
+      {/* Trial Lifecycle Control Modal */}
+      <AdminModal
+        open={Boolean(trialTarget)}
+        onClose={() => setTrialTarget(null)}
+        title={`Trial Controls: ${trialTarget?.organizationName || ""}`}
+        subtitle="Extend trial days, end trial without deleting customer data, or convert to a paid plan"
+      >
+        <form onSubmit={handleTrialSubmit} className="space-y-4">
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { id: "extend", label: "Extend Trial" },
+                { id: "activate_paid", label: "Convert to Paid" },
+                { id: "end", label: "End Trial" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTrialAction(opt.id)}
+                className={`py-2 px-3 rounded-lg text-xs font-semibold border cursor-pointer transition-colors ${
+                  trialAction === opt.id
+                    ? "bg-orange-50 border-orange-300 text-orange-700"
+                    : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {trialAction === "extend" && (
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Additional Days (1–90)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={90}
+                value={trialExtendDays}
+                onChange={(e) => setTrialExtendDays(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+          )}
+
+          {trialAction === "activate_paid" && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Paid Plan</label>
+                <select
+                  value={trialConvertPlan}
+                  onChange={(e) => setTrialConvertPlan(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+                >
+                  {plans.filter((p) => p.isActive).map((p) => (
+                    <option key={p.slug} value={p.slug}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Cycle</label>
+                <select
+                  value={trialConvertCycle}
+                  onChange={(e) => setTrialConvertCycle(e.target.value as "monthly" | "annual")}
+                  className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+                >
+                  <option value="monthly">Monthly</option>
+                  <option value="annual">Annual</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Payment</label>
+                <select
+                  value={trialConvertPaymentStatus}
+                  onChange={(e) => setTrialConvertPaymentStatus(e.target.value as "paid" | "pending")}
+                  className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+                >
+                  <option value="paid">Paid (Confirmed)</option>
+                  <option value="pending">Pending Invoice</option>
+                </select>
+              </div>
+            </div>
+          )}
+
+          {trialAction === "end" && (
+            <AdminAlert
+              variant="warning"
+              message="Ending this trial immediately blocks outbound messaging until a paid plan is activated. All customer contacts, messages, and WhatsApp settings are preserved."
+            />
+          )}
+
+          <div>
+            <label className="text-xs font-semibold text-slate-700 block mb-1">Audit Notes</label>
+            <input
+              type="text"
+              value={trialNotes}
+              onChange={(e) => setTrialNotes(e.target.value)}
+              placeholder="Reason for trial update (recorded in audit & history)"
+              className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setTrialTarget(null)}
+              className="px-4 py-2 rounded-lg text-xs font-semibold border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingTrial}
+              className={`px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50 ${
+                trialAction === "end" ? "bg-rose-600 hover:bg-rose-700" : "bg-orange-600 hover:bg-orange-700"
+              }`}
+            >
+              {savingTrial ? "Applying..." : "Apply Action"}
+            </button>
+          </div>
+        </form>
+      </AdminModal>
+
+      {/* Subscription History Modal */}
+      <AdminModal
+        open={Boolean(historyTarget)}
+        onClose={() => setHistoryTarget(null)}
+        title={`Subscription History: ${historyTarget?.organizationName || ""}`}
+        maxWidth="max-w-2xl"
+      >
+        {loadingHistory ? (
+          <AdminSkeletonRows rows={4} />
+        ) : historyRows.length === 0 ? (
+          <AdminEmptyState
+            icon={<History className="w-5 h-5" />}
+            title="No history entries yet"
+            description="Trial events, plan changes, and renewals will appear here."
+          />
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {historyRows.map((row) => (
+              <div key={row.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div>
+                  <div className="font-semibold text-slate-900">
+                    {row.eventType.replace(/_/g, " ")}
+                    {row.newPlanSlug ? ` · ${row.newPlanSlug}` : ""}
+                  </div>
+                  <div className="text-slate-500 mt-0.5">{row.notes || "—"}</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    By {row.actorEmail || "system"} · {new Date(row.createdAt).toLocaleString("en-IN")}
+                  </div>
+                </div>
+                <div className="text-right tabular-nums shrink-0">
+                  <div className="font-bold text-slate-900">
+                    {formatCurrency(row.amountPaise, row.currency)}
+                  </div>
+                  {row.paymentStatus && (
+                    <div className="text-[11px] text-slate-500 capitalize">{row.paymentStatus}</div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </AdminModal>
+
+      {/* Create / Edit Plan Modal */}
+      <AdminModal
+        open={planModalOpen}
+        onClose={() => setPlanModalOpen(false)}
+        title={editingPlan ? `Edit Plan: ${editingPlan.name}` : "Create Subscription Plan"}
+        subtitle="Configure INR monthly & annual pricing, messaging limits, WhatsApp accounts, and team capacity"
+        maxWidth="max-w-xl"
+      >
+        <form onSubmit={handleSavePlan} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Plan Slug</label>
+              <input
+                type="text"
+                required
+                disabled={Boolean(editingPlan)}
+                value={planSlug}
+                onChange={(e) => setPlanSlug(e.target.value)}
+                placeholder="e.g. business_plus"
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 disabled:bg-slate-100"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Plan Name</label>
+              <input
+                type="text"
+                required
+                value={planName}
+                onChange={(e) => setPlanName(e.target.value)}
+                placeholder="e.g. Business Plus"
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="text-xs font-semibold text-slate-700 block mb-1">Description</label>
+            <input
+              type="text"
+              value={planDesc}
+              onChange={(e) => setPlanDesc(e.target.value)}
+              placeholder="Short description shown to customers"
+              className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">Currency</label>
+              <select
+                value={planCurrency}
+                onChange={(e) => setPlanCurrency(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+              >
+                {supportedCurrencies.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Monthly Price ({planCurrency})
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                required
+                value={planMonthlyMajor}
+                onChange={(e) => setPlanMonthlyMajor(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Annual Price ({planCurrency})
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                required
+                value={planAnnualMajor}
+                onChange={(e) => setPlanAnnualMajor(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Monthly Message Limit
+              </label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={planMsgLimit}
+                onChange={(e) => setPlanMsgLimit(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                WhatsApp Numbers
+              </label>
+              <input
+                type="number"
+                min={1}
+                required
+                value={planWaLimit}
+                onChange={(e) => setPlanWaLimit(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-700 block mb-1">
+                Team Members
+              </label>
+              <input
+                type="number"
+                min={1}
+                required
+                value={planTeamLimit}
+                onChange={(e) => setPlanTeamLimit(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="text-xs font-semibold text-slate-700 block mb-1">
+              Plan Features (one per line)
+            </label>
+            <textarea
+              rows={4}
+              value={planFeaturesText}
+              onChange={(e) => setPlanFeaturesText(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
+            />
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={planIsPopular}
+              onChange={(e) => setPlanIsPopular(e.target.checked)}
+              className="rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+            />
+            Highlight as recommended plan on customer billing page
+          </label>
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setPlanModalOpen(false)}
+              className="px-4 py-2 rounded-lg text-xs font-semibold border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingPlan}
+              className="px-4 py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-700 text-white cursor-pointer disabled:opacity-50"
+            >
+              {savingPlan ? "Saving..." : editingPlan ? "Update Plan" : "Create Plan"}
+            </button>
+          </div>
+        </form>
+      </AdminModal>
+
+      {/* Confirm Plan Activate / Deactivate */}
+      <AdminConfirmModal
+        open={Boolean(confirmPlanToggle)}
+        onClose={() => setConfirmPlanToggle(null)}
+        onConfirm={handleConfirmTogglePlan}
+        title={confirmPlanToggle?.isActive ? "Deactivate Plan?" : "Activate Plan?"}
+        description={
+          confirmPlanToggle?.isActive
+            ? `Deactivating "${confirmPlanToggle.name}" hides it from new customer upgrades while preserving existing organizations currently subscribed to it.`
+            : `Activating "${confirmPlanToggle?.name}" makes it visible for customer upgrades and tenant assignments.`
+        }
+        confirmLabel={confirmPlanToggle?.isActive ? "Deactivate Plan" : "Activate Plan"}
+        confirmVariant={confirmPlanToggle?.isActive ? "danger" : "primary"}
+        loading={togglingPlan}
+      />
     </AdminLayout>
   );
 }

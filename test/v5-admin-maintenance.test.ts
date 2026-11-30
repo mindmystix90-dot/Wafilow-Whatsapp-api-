@@ -137,8 +137,8 @@ test("Embedded Signup v5 & Coexistence Parser Suite", async (t) => {
   });
 
   await t.test("buildEmbeddedSignupLoginOptions emits clean v5 extras without legacy sessionInfoVersion or featureType", () => {
-    const opts = buildEmbeddedSignupLoginOptions(" 9876543210123456 ");
-    assert.equal(opts.config_id, "9876543210123456");
+    const opts = buildEmbeddedSignupLoginOptions(" 1660930702392210 ");
+    assert.equal(opts.config_id, "1660930702392210");
     assert.equal(opts.response_type, "code");
     assert.equal(opts.override_default_response_type, true);
     assert.deepEqual(opts.extras, {
@@ -147,6 +147,68 @@ test("Embedded Signup v5 & Coexistence Parser Suite", async (t) => {
     });
     assert.equal("sessionInfoVersion" in (opts.extras || {}), false);
     assert.equal("featureType" in (opts.extras || {}), false);
+  });
+
+  await t.test("regression: missing META_CONFIG_ID fails closed and NEVER falls back to legacy ID 2934849833375100", async () => {
+    const prevConfigId = process.env.META_CONFIG_ID;
+    const prevEmbeddedConfigId = process.env.META_EMBEDDED_SIGNUP_CONFIG_ID;
+    const LEGACY_CONFIG_ID = "2934849833375100";
+    const NEW_CONFIG_ID = "1660930702392210";
+
+    try {
+      delete process.env.META_CONFIG_ID;
+      delete process.env.META_EMBEDDED_SIGNUP_CONFIG_ID;
+
+      const envWhenMissing = getServerWhatsAppEnv();
+      assert.equal(envWhenMissing.configId, undefined);
+      assert.notEqual(envWhenMissing.configId, LEGACY_CONFIG_ID);
+
+      // buildEmbeddedSignupLoginOptions must throw instead of silently falling back to legacy ID
+      assert.throws(
+        () => buildEmbeddedSignupLoginOptions(undefined),
+        /META_CONFIG_ID/
+      );
+      assert.throws(
+        () => buildEmbeddedSignupLoginOptions(""),
+        /META_CONFIG_ID/
+      );
+      assert.throws(
+        () => buildEmbeddedSignupLoginOptions("   "),
+        /META_CONFIG_ID/
+      );
+
+      // Setting META_CONFIG_ID to the verified Meta Configuration ID resolves cleanly
+      process.env.META_CONFIG_ID = NEW_CONFIG_ID;
+      const envWhenConfigured = getServerWhatsAppEnv();
+      assert.equal(envWhenConfigured.configId, NEW_CONFIG_ID);
+      assert.equal(buildEmbeddedSignupLoginOptions(envWhenConfigured.configId).config_id, NEW_CONFIG_ID);
+
+      // Source-level regression guard: legacy ID must not exist in runtime code or .env.example
+      const fs = await import("node:fs");
+      const path = await import("node:path");
+      const rootDir = process.cwd();
+      const guardedFiles = [
+        "lib/env.ts",
+        "lib/facebook-sdk.ts",
+        "app/api/whatsapp/config/route.ts",
+        "app/integrations/page.tsx",
+        "app/settings/page.tsx",
+        ".env.example",
+      ];
+      for (const relPath of guardedFiles) {
+        const content = fs.readFileSync(path.join(rootDir, relPath), "utf8");
+        assert.equal(
+          content.includes(LEGACY_CONFIG_ID),
+          false,
+          `Legacy Meta Config ID ${LEGACY_CONFIG_ID} must not remain hardcoded in ${relPath}`
+        );
+      }
+    } finally {
+      if (prevConfigId === undefined) delete process.env.META_CONFIG_ID;
+      else process.env.META_CONFIG_ID = prevConfigId;
+      if (prevEmbeddedConfigId === undefined) delete process.env.META_EMBEDDED_SIGNUP_CONFIG_ID;
+      else process.env.META_EMBEDDED_SIGNUP_CONFIG_ID = prevEmbeddedConfigId;
+    }
   });
 });
 

@@ -1,8 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSuperAdmin, handleAuthError } from "@/lib/admin-auth";
 import { upsertTenantBilling } from "@/lib/admin-store";
+import { listSubscriptionHistory } from "@/lib/plans";
 
 export const dynamic = "force-dynamic";
+
+export async function GET(
+  _req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    await requireSuperAdmin();
+    const { id } = await params;
+    const orgId = id.startsWith("sub_") ? id.replace("sub_", "") : id;
+    const history = await listSubscriptionHistory(orgId, { limit: 30 });
+    return NextResponse.json({
+      success: true,
+      organizationId: orgId,
+      history,
+    });
+  } catch (error: unknown) {
+    return handleAuthError(error);
+  }
+}
 
 export async function PUT(
   req: NextRequest,
@@ -18,6 +38,7 @@ export async function PUT(
     const body = await req.json().catch(() => ({}));
     const {
       planTier,
+      subscriptionPlanId,
       monthlyLimit,
       status,
       billingCycle,
@@ -25,6 +46,10 @@ export async function PUT(
       currency,
       paymentStatus,
       paymentMethod,
+      discountPercent,
+      discountAmountPaise,
+      discountNotes,
+      extendDays,
       invoiceRef,
       notes,
       currentPeriodEnd,
@@ -35,6 +60,10 @@ export async function PUT(
       orgId,
       {
         planTier: typeof planTier === "string" ? planTier : undefined,
+        subscriptionPlanId:
+          subscriptionPlanId === null || typeof subscriptionPlanId === "string"
+            ? subscriptionPlanId
+            : undefined,
         monthlyLimit:
           typeof monthlyLimit === "number" ? monthlyLimit : undefined,
         status:
@@ -48,6 +77,16 @@ export async function PUT(
           typeof paymentStatus === "string" ? paymentStatus : undefined,
         paymentMethod:
           typeof paymentMethod === "string" ? paymentMethod : undefined,
+        discountPercent:
+          typeof discountPercent === "number" ? discountPercent : undefined,
+        discountAmountPaise:
+          typeof discountAmountPaise === "number" ? discountAmountPaise : undefined,
+        discountNotes:
+          discountNotes === null || typeof discountNotes === "string"
+            ? discountNotes
+            : undefined,
+        extendDays:
+          typeof extendDays === "number" ? extendDays : undefined,
         invoiceRef:
           invoiceRef === null || typeof invoiceRef === "string"
             ? invoiceRef
@@ -70,7 +109,7 @@ export async function PUT(
       success: true,
       subscription,
       message: subscription.billingPersisted
-        ? "Subscription and manual billing updated successfully."
+        ? "Subscription and billing metadata updated successfully."
         : "Plan and quota updated. Run the latest billing migration to persist extended invoice metadata.",
     });
   } catch (error: unknown) {

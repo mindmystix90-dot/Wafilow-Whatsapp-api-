@@ -94,7 +94,7 @@ export default function PrivacyPolicyPage() {
               <div>
                 <strong className="text-slate-900 dark:text-white">B. WhatsApp Business Account (WABA) Information:</strong>
                 <p className="mt-1">
-                  When you connect your WhatsApp Business Account (via manual credentials or Meta Embedded Signup), we store your WhatsApp Business Account ID (WABA ID), Phone Number ID, display phone number, verified business name, quality rating, and associated access tokens.
+                  When you connect your WhatsApp Business Account (via guided WhatsApp onboarding or manual credentials), we store your WhatsApp Business Account ID (WABA ID), Phone Number ID, display phone number, verified business name, quality rating, and associated access tokens.
                 </p>
               </div>
 
@@ -156,7 +156,7 @@ export default function PrivacyPolicyPage() {
             </p>
             <ul className="list-disc pl-6 space-y-2">
               <li>
-                <strong>Encrypted Communications:</strong> All traffic between your browser and Wafilow servers, as well as traffic between Wafilow and Meta Graph API endpoints, is encrypted in transit via Transport Layer Security (TLS/HTTPS).
+                <strong>Encrypted Communications:</strong> All traffic between your browser and Wafilow servers, as well as traffic between Wafilow and WhatsApp Business Platform servers, is encrypted in transit via Transport Layer Security (TLS/HTTPS).
               </li>
               <li>
                 <strong>Server-Side Secret Isolation:</strong> Meta App Secrets, System User access tokens, and database credentials are stored exclusively on secure server environments and are never delivered to client-side browser code or logged in plain text.

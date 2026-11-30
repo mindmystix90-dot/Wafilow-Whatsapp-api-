@@ -499,7 +499,7 @@ export default function HeroSection({ onOpenDemo }: HeroSectionProps) {
                 </div>
               </div>
 
-              {/* FLOATING 3D CARD 2: Dual Coexistence Active Badge (Z: 85px) */}
+              {/* FLOATING 3D CARD 2: Mobile + Web Sync Active Badge (Z: 85px) */}
               <div
                 className="absolute -bottom-6 -left-4 sm:-bottom-7 sm:-left-6 z-30 p-3 rounded-2xl bg-[#0c1220]/95 backdrop-blur-md border border-emerald-500/40 shadow-2xl shadow-emerald-950/30 flex items-center gap-2.5 transition-transform duration-300 hidden sm:flex"
                 style={{
@@ -511,11 +511,11 @@ export default function HeroSection({ onOpenDemo }: HeroSectionProps) {
                 </div>
                 <div className="text-left">
                   <div className="flex items-center gap-1.5">
-                    <span className="font-bold text-xs text-white">Dual Coexistence</span>
+                    <span className="font-bold text-xs text-white">Mobile + Web Sync</span>
                     <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                   </div>
                   <span className="text-[10px] text-slate-400 block">
-                    Mobile App + Cloud API Synced
+                    WhatsApp Business App Synced
                   </span>
                 </div>
               </div>

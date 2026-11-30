@@ -76,7 +76,8 @@ export async function GET(req: NextRequest) {
         verifyToken: null,
         hasAccessToken: false,
         appId: serverWhatsAppEnv.appId || "3356483501181888",
-        configId: serverWhatsAppEnv.configId || "2934849833375100",
+        configId: serverWhatsAppEnv.configId || null,
+        embeddedSignupConfigured: Boolean(serverWhatsAppEnv.configId),
         apiVersion: serverWhatsAppEnv.apiVersion,
         webhookUrl,
       });
@@ -133,7 +134,8 @@ export async function GET(req: NextRequest) {
         lastCheckedAt: sandConfig.lastCheckedAt,
       },
       appId: activeConfig.appId,
-      configId: serverWhatsAppEnv.configId || "2934849833375100",
+      configId: serverWhatsAppEnv.configId || null,
+      embeddedSignupConfigured: Boolean(serverWhatsAppEnv.configId),
       apiVersion: serverWhatsAppEnv.apiVersion,
       webhookUrl,
     });

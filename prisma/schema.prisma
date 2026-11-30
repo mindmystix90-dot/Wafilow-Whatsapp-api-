@@ -85,6 +85,7 @@ model Organization {
   wabaAccounts        WhatsAppBusinessAccount[]
   whatsappConnections WhatsAppConnection[]
   tenantBilling       TenantBilling?
+  subscriptionHistory SubscriptionHistory[]
 
   @@index([status])
   @@index([planTier])
@@ -149,6 +150,9 @@ model Contact {
   conversations  Conversation[]
 
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, environment, updatedAt(sort: Desc)])
+  @@index([organizationId, environment, status])
 }
 
 model Conversation {
@@ -163,6 +167,8 @@ model Conversation {
 
   contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, environment, lastMessageAt(sort: Desc)])
 }
 
 model Template {
@@ -201,6 +207,12 @@ model Message {
 
   contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, direction, timestamp(sort: Desc)])
+  @@index([organizationId, environment, status])
+  @@index([contactId, environment, timestamp(sort: Desc)])
+  @@index([status])
+  @@index([timestamp(sort: Desc)])
 }
 
 model AuditLog {
@@ -208,7 +220,7 @@ model AuditLog {
   actorId    String
   actorEmail String
   action     String   // e.g. "USER_STATUS_CHANGE", "ORGANIZATION_STATUS_CHANGE", "QUOTA_OVERRIDE_UPDATE"
-  targetType String   // "USER" | "ORGANIZATION" | "QUOTA" | "SUBSCRIPTION" | "SYSTEM"
+  targetType String   // "USER" | "ORGANIZATION" | "QUOTA" | "SUBSCRIPTION" | "PLAN" | "TRIAL" | "SYSTEM"
   targetId   String
   details    String?  // JSON stringified payload
   ipAddress  String?
@@ -234,28 +246,91 @@ model PasswordResetToken {
   @@index([expiresAt])
 }
 
-model TenantBilling {
-  id                 String       @id @default(cuid())
-  organizationId     String       @unique
-  planTier           String       @default("starter")
-  billingCycle       String       @default("monthly") // "monthly" | "quarterly" | "annual" | "custom"
-  amountCents        Int          @default(0)
-  currency           String       @default("USD")
-  paymentStatus      String       @default("paid") // "paid" | "pending" | "overdue" | "trial" | "waived"
-  paymentMethod      String?      @default("manual") // "manual" | "bank_transfer" | "invoice" | "cash" | "complimentary"
-  invoiceRef         String?
-  notes              String?
-  currentPeriodStart DateTime?
-  currentPeriodEnd   DateTime?
-  lastPaidAt         DateTime?
-  updatedBy          String?
-  createdAt          DateTime     @default(now())
-  updatedAt          DateTime     @updatedAt
+model SubscriptionPlan {
+  id                   String          @id @default(cuid())
+  slug                 String          @unique
+  name                 String
+  description          String?
+  currency             String          @default("INR")
+  monthlyPricePaise    Int             @default(0)
+  annualPricePaise     Int             @default(0)
+  messageLimit         Int             @default(5000)
+  whatsappAccountLimit Int             @default(1)
+  teamMemberLimit      Int             @default(3)
+  features             String          @default("[]") // JSON array of feature strings
+  isActive             Boolean         @default(true)
+  isPopular            Boolean         @default(false)
+  sortOrder            Int             @default(0)
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  tenantBillings TenantBilling[]
+
+  @@index([isActive, sortOrder])
+}
+
+model TenantBilling {
+  id                       String            @id @default(cuid())
+  organizationId           String            @unique
+  subscriptionPlanId       String?
+  planTier                 String            @default("starter")
+  billingCycle             String            @default("monthly") // "monthly" | "quarterly" | "annual" | "custom"
+  amountCents              Int               @default(0) // Integer minor units (paise for INR, cents for legacy USD)
+  currency                 String            @default("INR")
+  paymentStatus            String            @default("pending") // "paid" | "pending" | "overdue" | "trial" | "waived"
+  paymentMethod            String?           @default("manual") // "manual" | "bank_transfer" | "upi" | "invoice" | "cash" | "complimentary"
+  invoiceRef               String?
+  notes                    String?
+  currentPeriodStart       DateTime?
+  currentPeriodEnd         DateTime?
+  lastPaidAt               DateTime?
+  trialStartedAt           DateTime?
+  trialEndsAt              DateTime?
+  trialStatus              String            @default("none") // "none" | "active" | "expired" | "converted" | "ended"
+  trialUsed                Boolean           @default(false)
+  trialExtendedCount       Int               @default(0)
+  trialNotice3dSentAt      DateTime?
+  trialNotice1dSentAt      DateTime?
+  trialNoticeExpiredSentAt DateTime?
+  discountPercent          Int               @default(0)
+  discountAmountPaise      Int               @default(0)
+  discountNotes            String?
+  subscriptionStatus       String            @default("active") // "trialing" | "active" | "expired" | "suspended" | "canceled"
+  updatedBy                String?
+  createdAt                DateTime          @default(now())
+  updatedAt                DateTime          @updatedAt
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscriptionPlan SubscriptionPlan? @relation(fields: [subscriptionPlanId], references: [id], onDelete: SetNull)
 
   @@index([paymentStatus])
   @@index([planTier])
+  @@index([trialStatus, trialEndsAt])
+  @@index([subscriptionPlanId])
+}
+
+model SubscriptionHistory {
+  id               String    @id @default(cuid())
+  organizationId   String
+  eventType        String    // "TRIAL_STARTED" | "TRIAL_EXTENDED" | "TRIAL_ENDED" | "TRIAL_EXPIRED" | "PLAN_ASSIGNED" | "PLAN_CHANGED" | "SUBSCRIPTION_EXTENDED" | "DISCOUNT_APPLIED" | "PAYMENT_STATUS_UPDATED"
+  previousPlanSlug String?
+  newPlanSlug      String?
+  billingCycle     String?
+  amountPaise      Int?
+  discountPercent  Int?
+  currency         String    @default("INR")
+  paymentStatus    String?
+  periodStart      DateTime?
+  periodEnd        DateTime?
+  notes            String?
+  actorId          String?
+  actorEmail       String?
+  createdAt        DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@index([eventType])
 }
 
 model PlatformSetting {

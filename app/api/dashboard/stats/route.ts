@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getWhatsAppConnection, validateEnvironment, WhatsAppEnvironment } from "@/lib/whatsapp";
 import { requireActiveUserSession, handleAuthError } from "@/lib/admin-auth";
+import { getOrganizationBillingSummary } from "@/lib/plans";
 
 export const dynamic = "force-dynamic";
 
@@ -19,67 +20,51 @@ export async function GET(req: NextRequest) {
       environment = "production";
     }
 
-
-    const [prodConfig, sandConfig] = await Promise.all([
-      getWhatsAppConnection(orgId, "production"),
-      getWhatsAppConnection(orgId, "sandbox"),
-    ]);
-
-    const activeConfig = environment === "sandbox" ? sandConfig : prodConfig;
-
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
 
     const msgOrgFilter = { organizationId: orgId, environment };
     const contactOrgFilter = { organizationId: orgId, environment };
 
-    // 1. Precise metrics from Prisma database for this environment
+    // Performance optimization: consolidate 13 sequential/scattered queries into one parallel batch
+    // using grouped aggregations + billing/trial summary in the same request.
     const [
-      totalMessages,
-      totalOutbound,
-      totalInbound,
-      deliveredOutbound,
-      readMessages,
-      totalContacts,
-      activeContacts,
-      messagesSentToday,
-      messagesDeliveredToday,
+      prodConfig,
+      sandConfig,
+      messageGroups,
+      todayOutboundGroups,
+      contactGroups,
       openConversations,
+      recentContacts,
+      billingSummary,
     ] = await Promise.all([
-      prisma.message.count({ where: msgOrgFilter }).catch(() => 0),
-      prisma.message.count({ where: { ...msgOrgFilter, direction: "outbound" } }).catch(() => 0),
-      prisma.message.count({ where: { ...msgOrgFilter, direction: "inbound" } }).catch(() => 0),
+      getWhatsAppConnection(orgId, "production"),
+      getWhatsAppConnection(orgId, "sandbox"),
       prisma.message
-        .count({
-          where: {
-            ...msgOrgFilter,
-            direction: "outbound",
-            status: { in: ["delivered", "read"] },
-          },
+        .groupBy({
+          by: ["direction", "status"],
+          where: msgOrgFilter,
+          _count: { _all: true },
         })
-        .catch(() => 0),
-      prisma.message.count({ where: { ...msgOrgFilter, status: "read" } }).catch(() => 0),
-      prisma.contact.count({ where: contactOrgFilter }).catch(() => 0),
-      prisma.contact.count({ where: { ...contactOrgFilter, status: "active" } }).catch(() => 0),
+        .catch(() => []),
       prisma.message
-        .count({
+        .groupBy({
+          by: ["status"],
           where: {
             ...msgOrgFilter,
             direction: "outbound",
             timestamp: { gte: todayStart },
           },
+          _count: { _all: true },
         })
-        .catch(() => 0),
-      prisma.message
-        .count({
-          where: {
-            ...msgOrgFilter,
-            direction: "outbound",
-            status: { in: ["delivered", "read"] },
-            timestamp: { gte: todayStart },
-          },
+        .catch(() => []),
+      prisma.contact
+        .groupBy({
+          by: ["status"],
+          where: contactOrgFilter,
+          _count: { _all: true },
         })
-        .catch(() => 0),
+        .catch(() => []),
       prisma.contact
         .count({
           where: {
@@ -90,27 +75,70 @@ export async function GET(req: NextRequest) {
           },
         })
         .catch(() => 0),
+      prisma.contact
+        .findMany({
+          where: contactOrgFilter,
+          include: {
+            messages: {
+              where: { environment },
+              orderBy: { timestamp: "desc" },
+              take: 1,
+            },
+          },
+          orderBy: { updatedAt: "desc" },
+          take: 5,
+        })
+        .catch(() => []),
+      orgId ? getOrganizationBillingSummary(orgId).catch(() => null) : Promise.resolve(null),
     ]);
+
+    const activeConfig = environment === "sandbox" ? sandConfig : prodConfig;
+
+    let totalMessages = 0;
+    let totalOutbound = 0;
+    let totalInbound = 0;
+    let deliveredOutbound = 0;
+    let readMessages = 0;
+
+    for (const row of messageGroups) {
+      const cnt = row._count?._all ?? 0;
+      totalMessages += cnt;
+      if (row.direction === "outbound") {
+        totalOutbound += cnt;
+        if (row.status === "delivered" || row.status === "read") {
+          deliveredOutbound += cnt;
+        }
+      } else if (row.direction === "inbound") {
+        totalInbound += cnt;
+      }
+      if (row.status === "read") {
+        readMessages += cnt;
+      }
+    }
+
+    let messagesSentToday = 0;
+    let messagesDeliveredToday = 0;
+    for (const row of todayOutboundGroups) {
+      const cnt = row._count?._all ?? 0;
+      messagesSentToday += cnt;
+      if (row.status === "delivered" || row.status === "read") {
+        messagesDeliveredToday += cnt;
+      }
+    }
+
+    let totalContacts = 0;
+    let activeContacts = 0;
+    for (const row of contactGroups) {
+      const cnt = row._count?._all ?? 0;
+      totalContacts += cnt;
+      if (row.status === "active") {
+        activeContacts += cnt;
+      }
+    }
 
     const deliveryRate =
       totalOutbound > 0 ? Math.round((deliveredOutbound / totalOutbound) * 100) : 0;
     const readRate = totalMessages > 0 ? Math.round((readMessages / totalMessages) * 100) : 0;
-
-    // 2. Recent Active Customer Inquiries / Conversations from real DB
-    const recentContacts = await prisma.contact
-      .findMany({
-        where: contactOrgFilter,
-        include: {
-          messages: {
-            where: { environment },
-            orderBy: { timestamp: "desc" },
-            take: 1,
-          },
-        },
-        orderBy: { updatedAt: "desc" },
-        take: 5,
-      })
-      .catch(() => []);
 
     const recentInquiries = recentContacts.map((c) => {
       const latestMsg = c.messages[0];
@@ -156,6 +184,21 @@ export async function GET(req: NextRequest) {
         readRate,
       },
       recentInquiries,
+      subscription: billingSummary
+        ? {
+            planSlug: billingSummary.plan.slug,
+            planName: billingSummary.plan.name,
+            currency: billingSummary.billing.currency,
+            monthlyLimit: billingSummary.limits.monthlyMessages,
+            usedThisMonth: billingSummary.usage.outboundMessagesThisMonth,
+            remainingMessages: billingSummary.usage.remainingMessages,
+            percentageUsed: billingSummary.usage.percentageUsed,
+            resetDate: billingSummary.usage.resetDate,
+            subscriptionStatus: billingSummary.billing.subscriptionStatus,
+            paymentStatus: billingSummary.billing.paymentStatus,
+            trial: billingSummary.trial,
+          }
+        : null,
       metaConfig: {
         isConfigured: activeConfig.isConfigured,
         phoneNumberId: activeConfig.phoneNumberId || "Not configured",
@@ -186,4 +229,3 @@ export async function GET(req: NextRequest) {
     return handleAuthError(error);
   }
 }
-

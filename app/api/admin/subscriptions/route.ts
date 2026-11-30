@@ -12,7 +12,7 @@ export async function GET(req: NextRequest) {
     const search = searchParams.get("search") || undefined;
     const plan = searchParams.get("plan") || undefined;
 
-    const { subscriptions, billingSchemaReady } =
+    const { subscriptions, billingSchemaReady, defaultCurrency } =
       await listSubscriptionsWithBilling({ search, plan });
 
     return NextResponse.json({
@@ -20,6 +20,7 @@ export async function GET(req: NextRequest) {
       subscriptions,
       count: subscriptions.length,
       billingSchemaReady,
+      defaultCurrency,
     });
   } catch (error: unknown) {
     return handleAuthError(error);

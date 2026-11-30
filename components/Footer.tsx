@@ -18,12 +18,12 @@ export default function Footer() {
               </span>
             </div>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-sm leading-relaxed">
-              Enterprise WhatsApp Business Platform interface for high-velocity customer conversations, Meta HSM templates, broadcast campaigns, and automated webhooks.
+              Enterprise WhatsApp Business Platform interface for high-velocity customer conversations, message templates, broadcast campaigns, and real-time webhooks.
             </p>
             <div className="text-[11px] text-slate-400 flex items-center gap-2 pt-2">
-              <span>Meta WhatsApp Cloud API</span>
+              <span>WhatsApp Business Platform</span>
               <span>·</span>
-              <span>Cloud API Coexistence</span>
+              <span>Mobile &amp; Web Sync</span>
               <span>·</span>
               <span>Encrypted Storage</span>
             </div>
@@ -56,7 +56,7 @@ export default function Footer() {
               </li>
               <li>
                 <Link href="/settings" className="hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors">
-                  API & Coexistence Settings
+                  WhatsApp Connection Settings
                 </Link>
               </li>
             </ul>
@@ -99,7 +99,7 @@ export default function Footer() {
         <div className="border-t border-slate-200/80 dark:border-slate-800/80 mt-8 pt-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400 dark:text-slate-500">
           <p>© {new Date().getFullYear()} Wafilow CRM. All rights reserved.</p>
           <p className="text-center sm:text-right">
-            WhatsApp and Meta are registered trademarks of Meta Platforms, Inc. Wafilow is an independent WhatsApp Cloud API management interface.
+            WhatsApp is a registered trademark of Meta Platforms, Inc. Wafilow is an independent WhatsApp Business platform.
           </p>
         </div>
       </div>

@@ -69,9 +69,9 @@ export function getServerWhatsAppEnv(): ServerWhatsAppEnv {
     undefined;
 
   const configId =
-    process.env.META_CONFIG_ID ||
-    process.env.META_EMBEDDED_SIGNUP_CONFIG_ID ||
-    "2934849833375100";
+    process.env.META_CONFIG_ID?.trim() ||
+    process.env.META_EMBEDDED_SIGNUP_CONFIG_ID?.trim() ||
+    undefined;
 
   const isConfigured = Boolean(accessToken && phoneNumberId);
 
@@ -83,7 +83,7 @@ export function getServerWhatsAppEnv(): ServerWhatsAppEnv {
     verifyToken: verifyToken.trim(),
     appId: appId?.trim() || "3356483501181888",
     appSecret: appSecret?.trim(),
-    configId: configId.trim(),
+    configId,
     isConfigured,
   };
 }

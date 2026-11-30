@@ -138,9 +138,14 @@ export interface EmbeddedSignupResult {
  *   which are ignored/superseded in v5 (Business App onboarding is enabled by default in v5).
  */
 export function buildEmbeddedSignupLoginOptions(
-  configId: string = "2934849833375100"
+  configId?: string | null
 ): FbLoginOptions {
-  const effectiveConfigId = (configId || "2934849833375100").trim();
+  const effectiveConfigId = typeof configId === "string" ? configId.trim() : "";
+  if (!effectiveConfigId) {
+    throw new Error(
+      "Meta Embedded Signup Configuration ID (META_CONFIG_ID) is not configured on the server."
+    );
+  }
   return {
     config_id: effectiveConfigId,
     response_type: "code",
@@ -160,16 +165,19 @@ export function buildEmbeddedSignupLoginOptions(
  */
 export async function launchEmbeddedSignup({
   appId = "3356483501181888",
-  configId = "2934849833375100",
+  configId,
   version = "v24.0",
 }: {
   appId?: string;
-  configId?: string;
+  configId?: string | null;
   version?: string;
 } = {}): Promise<EmbeddedSignupResult> {
   if (typeof window === "undefined") {
     throw new Error("Embedded Signup can only be launched in a browser environment.");
   }
+
+  // Validate server-provided configuration ID fail-closed before initializing Meta SDK
+  const loginOptions = buildEmbeddedSignupLoginOptions(configId);
 
   const ALLOWED_HOSTS = new Set([
     "wafilow-whatsapp-api.vercel.app",
@@ -292,8 +300,6 @@ export async function launchEmbeddedSignup({
         isCoexistence: parsed.isCoexistenceSession,
       });
     };
-
-    const loginOptions = buildEmbeddedSignupLoginOptions(configId);
 
     if (process.env.NODE_ENV !== "production") {
       console.debug("[Embedded Signup] Launching Meta login flow", {

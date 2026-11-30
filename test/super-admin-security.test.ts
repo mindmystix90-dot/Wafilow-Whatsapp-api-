@@ -781,7 +781,9 @@ test("Customer Dossier & Quotas Suite", async (t) => {
     assert.equal(metrics.users.customers, 2);
     assert.equal(metrics.users.admins, 1);
     assert.equal(metrics.users.superAdmins, 1);
-    // MRR: starter ($29) + growth ($79) + pro ($199) = $307
-    assert.equal(metrics.subscriptions.estimatedMRR, 307);
+    // Active INR MRR: starter (₹499) + growth (₹999) = ₹1,498 (suspended pro org excluded)
+    assert.equal(metrics.currency, "INR");
+    assert.equal(metrics.subscriptions.estimatedMRR, 1498);
+    assert.equal(metrics.subscriptions.estimatedMRRPaise, 149800);
   });
 });

@@ -38,7 +38,7 @@ export default function WatchDemoModal({ isOpen, onClose }: WatchDemoModalProps)
                 Wafilow Platform Interactive Walkthrough
               </h3>
               <p className="text-xs text-slate-400">
-                Meta WhatsApp Cloud API Enterprise CRM Tour
+                WhatsApp Business Platform CRM Tour
               </p>
             </div>
           </div>
@@ -57,7 +57,7 @@ export default function WatchDemoModal({ isOpen, onClose }: WatchDemoModalProps)
         <div className="flex flex-wrap gap-2 border-b border-slate-800/80 pb-3">
           {[
             { id: "inbox", label: "Shared Live Inbox", icon: MessageSquare },
-            { id: "coexistence", label: "Dual Coexistence Bridge", icon: Smartphone },
+            { id: "coexistence", label: "Mobile & Web Sync", icon: Smartphone },
             { id: "templates", label: "HSM Templates", icon: FileText },
             { id: "automation", label: "Workflows & Webhooks", icon: Zap },
           ].map((tab) => {
@@ -98,7 +98,7 @@ export default function WatchDemoModal({ isOpen, onClose }: WatchDemoModalProps)
                 </div>
                 <div className="p-3 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-white ml-8">
                   <span className="text-[10px] text-violet-200 block font-mono flex items-center justify-between">
-                    <span>Agent Reply via WhatsApp Cloud API</span>
+                    <span>Agent Reply via WhatsApp Business</span>
                     <span className="flex items-center gap-1 text-cyan-300">
                       <CheckCheck className="w-3.5 h-3.5" /> Read
                     </span>
@@ -116,7 +116,7 @@ export default function WatchDemoModal({ isOpen, onClose }: WatchDemoModalProps)
                 <span>Keep Your Mobile WhatsApp Business App Active</span>
               </div>
               <p className="text-slate-400">
-                Embedded Signup connects your existing WhatsApp Business account directly to Wafilow with Business App Coexistence enabled.
+                Connect your existing WhatsApp Business Account directly to Wafilow while continuing to use your WhatsApp Business mobile app seamlessly.
               </p>
               <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-800/60 text-emerald-300">
                 ✓ Chat on your smartphone while automating broadcasts and CRM workflows on Wafilow.
@@ -140,7 +140,7 @@ export default function WatchDemoModal({ isOpen, onClose }: WatchDemoModalProps)
             <div className="space-y-3 text-xs leading-relaxed text-slate-300">
               <div className="flex items-center gap-2 text-blue-400 font-bold">
                 <Zap className="w-4 h-4" />
-                <span>Direct Meta Webhook Dispatcher</span>
+                <span>Real-Time Webhook Dispatcher</span>
               </div>
               <p className="text-slate-400">
                 Inbound messages and delivery ticks verify payload HMAC SHA-256 signatures via <code className="bg-slate-900 px-1.5 py-0.5 rounded text-blue-300 font-mono">x-hub-signature-256</code> to ensure 100% cryptographic authenticity.

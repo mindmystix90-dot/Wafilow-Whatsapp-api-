@@ -16,6 +16,9 @@ import {
   AlertCircle,
   Beaker,
   Building2,
+  Clock,
+  CreditCard,
+  ShieldAlert,
 } from "lucide-react";
 
 interface DashboardStats {
@@ -52,11 +55,39 @@ interface MetaConfigInfo {
   verifyToken: string;
 }
 
+interface DashboardSubscriptionInfo {
+  planSlug: string;
+  planName: string;
+  currency: string;
+  monthlyLimit: number;
+  usedThisMonth: number;
+  remainingMessages: number;
+  percentageUsed: number;
+  resetDate: string;
+  subscriptionStatus: string;
+  paymentStatus: string;
+  trial: {
+    status: "none" | "active" | "expired" | "converted" | "ended";
+    isTrialing: boolean;
+    isExpired: boolean;
+    startedAt: string | null;
+    endsAt: string | null;
+    daysRemaining: number;
+    hoursRemaining: number;
+    activeNotification: {
+      level: "3d" | "1d" | "expired";
+      title: string;
+      message: string;
+    } | null;
+  };
+}
+
 export default function DashboardPage() {
   const [environment, setEnvironment] = useState<"production" | "sandbox">("production");
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [recentInquiries, setRecentInquiries] = useState<RecentInquiry[]>([]);
   const [metaConfig, setMetaConfig] = useState<MetaConfigInfo | null>(null);
+  const [subscription, setSubscription] = useState<DashboardSubscriptionInfo | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   const fetchDashboardData = async () => {
@@ -69,6 +100,7 @@ export default function DashboardPage() {
           setStats(data.stats);
           setRecentInquiries(data.recentInquiries || []);
           setMetaConfig(data.metaConfig || null);
+          setSubscription(data.subscription || null);
         }
       }
     } catch (err) {
@@ -90,6 +122,7 @@ export default function DashboardPage() {
             setStats(data.stats);
             setRecentInquiries(data.recentInquiries || []);
             setMetaConfig(data.metaConfig || null);
+            setSubscription(data.subscription || null);
           }
         }
       } catch (err) {
@@ -159,6 +192,119 @@ export default function DashboardPage() {
       }
     >
       <div className="space-y-6">
+        {/* Trial Status & Notification Banner (server-side UTC computed, zero auto-charge) */}
+        {subscription?.trial && (subscription.trial.isTrialing || subscription.trial.isExpired) && (
+          <div
+            className={`p-4 sm:p-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+              subscription.trial.isExpired
+                ? "bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-950 dark:text-rose-100"
+                : subscription.trial.activeNotification?.level === "1d"
+                ? "bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-100"
+                : subscription.trial.activeNotification?.level === "3d"
+                ? "bg-orange-50 dark:bg-orange-950/30 border-orange-200 dark:border-orange-800 text-orange-950 dark:text-orange-100"
+                : "bg-indigo-50/70 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800 text-slate-900 dark:text-white"
+            }`}
+          >
+            <div className="flex items-start gap-3.5">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                  subscription.trial.isExpired
+                    ? "bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-300 border-rose-200 dark:border-rose-700"
+                    : subscription.trial.activeNotification
+                    ? "bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-700"
+                    : "bg-indigo-100 dark:bg-indigo-900/50 text-indigo-600 dark:text-indigo-300 border-indigo-200 dark:border-indigo-700"
+                }`}
+              >
+                {subscription.trial.isExpired ? (
+                  <ShieldAlert className="w-5 h-5" />
+                ) : (
+                  <Clock className="w-5 h-5" />
+                )}
+              </div>
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-sm">
+                    {subscription.trial.isExpired
+                      ? "7-Day Free Trial Expired"
+                      : subscription.trial.activeNotification
+                      ? subscription.trial.activeNotification.title
+                      : `7-Day Free Trial Active — ${subscription.trial.daysRemaining} ${
+                          subscription.trial.daysRemaining === 1 ? "day" : "days"
+                        } remaining`}
+                  </span>
+                  {subscription.trial.endsAt && (
+                    <span className="text-xs font-medium opacity-80 tabular-nums">
+                      ({subscription.trial.isExpired ? "Ended" : "Ends"}{" "}
+                      {new Date(subscription.trial.endsAt).toLocaleDateString("en-IN", {
+                        day: "numeric",
+                        month: "short",
+                        year: "numeric",
+                      })}
+                      )
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs opacity-85 leading-relaxed max-w-2xl">
+                  {subscription.trial.activeNotification
+                    ? subscription.trial.activeNotification.message
+                    : "Explore WhatsApp Business messaging, inbox, and contacts during your free trial. You will never be charged automatically when your trial ends."}
+                </p>
+              </div>
+            </div>
+            <Link
+              href="/billing"
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors shrink-0 ${
+                subscription.trial.isExpired
+                  ? "bg-rose-600 hover:bg-rose-700 text-white"
+                  : "bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90"
+              }`}
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              <span>{subscription.trial.isExpired ? "View Upgrade Plans" : "Plan & Billing"}</span>
+            </Link>
+          </div>
+        )}
+
+        {/* Current Plan & Monthly Quota Strip */}
+        {subscription && (
+          <div className="p-4 sm:p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800/80 bg-white dark:bg-[#0c1220] shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {subscription.planName} Plan
+                </span>
+                <span>·</span>
+                <span className="capitalize">{subscription.subscriptionStatus}</span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                {subscription.usedThisMonth.toLocaleString("en-IN")} of{" "}
+                {subscription.monthlyLimit.toLocaleString("en-IN")} monthly outbound messages used (
+                {subscription.percentageUsed}%)
+              </p>
+            </div>
+            <div className="flex items-center gap-4 flex-1 max-w-md">
+              <div className="flex-1 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    subscription.percentageUsed >= 90
+                      ? "bg-rose-500"
+                      : subscription.percentageUsed >= 75
+                      ? "bg-amber-500"
+                      : "bg-indigo-600"
+                  }`}
+                  style={{ width: `${Math.min(100, subscription.percentageUsed)}%` }}
+                />
+              </div>
+              <Link
+                href="/billing"
+                className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
+              >
+                Manage Plan →
+              </Link>
+            </div>
+          </div>
+        )}
+
         {/* Active Environment Status Banner */}
         <div
           className={`p-4 sm:p-5 rounded-2xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
@@ -191,10 +337,10 @@ export default function DashboardPage() {
               <div className="flex items-center gap-2">
                 <span className="font-bold text-sm">
                   {environment === "sandbox"
-                    ? "Meta Developer Sandbox Environment Active"
+                    ? "Sandbox Test Mode Active"
                     : metaConfig?.isConfigured
-                    ? "Meta WhatsApp Cloud API Connected (Live)"
-                    : "Production WhatsApp Not Connected"}
+                    ? "WhatsApp Connected"
+                    : "WhatsApp Not Connected"}
                 </span>
                 <span
                   className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
@@ -210,10 +356,10 @@ export default function DashboardPage() {
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-2xl">
                 {environment === "sandbox"
-                  ? "Displaying metrics for your Meta Developer Sandbox test channel. Test pings and messages sent in Sandbox do not reach live business customers."
+                  ? "Displaying metrics for your Sandbox test channel. Test messages sent in Sandbox mode do not reach live business customers."
                   : metaConfig?.isConfigured
-                  ? `Active WABA ID ${metaConfig.wabaId} with Phone Number ID ${metaConfig.phoneNumberId}. Real customer inquiries and outbound delivery tracked.`
-                  : "Connect your Meta Business account via Embedded Signup or configure credentials in Settings to start messaging live customers."}
+                  ? `WhatsApp Business Account connected with Phone Number ${metaConfig.phoneNumberId}. Customer conversations and delivery metrics are live.`
+                  : "Connect your WhatsApp Business Account in Settings to start messaging live customers."}
               </p>
             </div>
           </div>

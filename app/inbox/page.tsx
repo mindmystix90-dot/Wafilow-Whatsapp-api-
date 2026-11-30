@@ -268,7 +268,7 @@ function InboxContent() {
         type: "registration",
         title: "Phone Number Registration Required",
         description:
-          "Meta reports that this WhatsApp phone number is not registered on WhatsApp Business Platform. Complete your 6-digit two-step verification PIN registration in Settings to enable messaging.",
+          "This WhatsApp phone number is not registered yet. Complete your 6-digit two-step verification PIN registration in Settings to enable messaging.",
         actionLink: "/settings?tab=production&action=register",
         actionLabel: "Register PIN in Settings",
         actionType: "register",
@@ -282,27 +282,27 @@ function InboxContent() {
         type: "window_closed",
         title: "24-Hour Customer Window Expired",
         description:
-          "More than 24 hours have passed since the customer's last reply. Outside this window, Meta policy requires sending an approved Template (e.g. 'hello_world') to re-open the conversation.",
+          "More than 24 hours have passed since the customer's last reply. Outside this window, WhatsApp requires sending an approved Template (e.g. 'hello_world') to re-open the conversation.",
         actionType: "send_template",
         actionLabel: "Send 'hello_world' Template",
       });
     } else if (errorCode === 190 || errorType === "token_expired") {
       setConnectionNotice({
         type: "token_expired",
-        title: "Meta Access Token Expired",
+        title: "WhatsApp Connection Expired",
         description:
-          "Your Meta System User Access Token has expired or been invalidated. Update your permanent access token in Settings.",
+          "Your WhatsApp connection authorization has expired. Reconnect WhatsApp or update your credentials in Settings.",
         actionLink: "/settings",
-        actionLabel: "Update Access Token",
+        actionLabel: "Reconnect WhatsApp",
       });
     } else if (errorCode === 200 || errorCode === 10 || errorType === "permission") {
       setConnectionNotice({
         type: "permission",
         title: "WhatsApp Permissions Required",
         description:
-          "Your Meta token is missing required messaging permissions ('whatsapp_business_messaging'). Review permissions in Meta Business Suite.",
+          "Your WhatsApp connection is missing required messaging permissions. Reconnect WhatsApp in Settings to restore access.",
         actionLink: "/settings",
-        actionLabel: "Review Credentials",
+        actionLabel: "Review Connection",
       });
     }
   };
@@ -525,7 +525,7 @@ function InboxContent() {
   return (
     <AppLayout
       title="Live Inbox"
-      subtitle="Real-time multi-agent conversation management via Meta WhatsApp Cloud API"
+      subtitle="Real-time multi-agent WhatsApp Business conversation management"
       hideMobileBottomNav={Boolean(selectedId)}
       hideMobileHeader={Boolean(selectedId)}
       noMainPadding={Boolean(selectedId)}
@@ -781,7 +781,7 @@ function InboxContent() {
                       {activeConv.name ? activeConv.name[0]?.toUpperCase() : "W"}
                     </div>
                     <span
-                      title="Cloud API Active"
+                      title="WhatsApp Connected"
                       className="w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-[#111827] absolute bottom-0 right-0"
                     />
                   </div>
@@ -807,7 +807,7 @@ function InboxContent() {
                           </span>
                         ) : (
                           <span
-                            title="More than 24h have passed since customer's last reply. Meta policy requires approved Templates only."
+                            title="More than 24h have passed since customer's last reply. WhatsApp requires approved Templates only."
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20"
                           >
                             <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
@@ -851,7 +851,7 @@ function InboxContent() {
                   <div className="flex items-center gap-1.5 font-medium truncate">
                     <Beaker className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                     <span className="truncate">
-                      <strong>SANDBOX TEST MODE:</strong> Using Meta Developer test phone number. Real production customers will not receive these messages.
+                      <strong>SANDBOX TEST MODE:</strong> Using Sandbox test phone number. Real production customers will not receive these messages.
                     </span>
                   </div>
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500 text-white uppercase shrink-0">
@@ -929,7 +929,7 @@ function InboxContent() {
                       No messages recorded yet
                     </p>
                     <p className="text-[11px] text-slate-400 max-w-xs mx-auto">
-                      Send a message below to start chatting via Meta WhatsApp Cloud API.
+                      Send a message below to start chatting over WhatsApp Business.
                     </p>
                   </div>
                 ) : (
@@ -1022,7 +1022,7 @@ function InboxContent() {
                                 setErrorModal({
                                   open: true,
                                   messageText: m.text,
-                                  errorMessage: m.errorMessage || "Meta rejected the outbound message dispatch.",
+                                  errorMessage: m.errorMessage || "WhatsApp could not deliver the outbound message.",
                                   errorCode: m.errorCode,
                                   errorType: m.errorType,
                                   phone: activeConv.phone,
@@ -1048,7 +1048,7 @@ function InboxContent() {
                     <div className="flex items-center gap-2 min-w-0">
                       <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
                       <span className="text-[11px] leading-relaxed">
-                        <strong>24h Window Expired:</strong> Free-form text is blocked by Meta. Send an approved template message to re-open the conversation.
+                        <strong>24h Window Expired:</strong> Free-form text is temporarily paused. Send an approved template message to re-open the conversation.
                       </span>
                     </div>
                     <button
@@ -1078,7 +1078,7 @@ function InboxContent() {
                     )}
                     <span className="text-slate-500 dark:text-slate-400 text-[11px] hidden sm:inline">
                       {environment === "sandbox"
-                        ? "• Sending via Meta Sandbox Test Number (Safe testing)"
+                        ? "• Sending via Sandbox Test Number (Safe testing)"
                         : "• Sending via Verified Business Number (Live customer)"}
                     </span>
                   </div>
@@ -1205,7 +1205,7 @@ function InboxContent() {
                   Active WhatsApp
                 </span>
                 <span className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-500/10 text-indigo-700 dark:text-indigo-400 border border-indigo-500/20">
-                  WhatsApp Cloud API
+                  WhatsApp Business
                 </span>
               </div>
             </div>
@@ -1285,7 +1285,7 @@ function InboxContent() {
                 WhatsApp Channel
               </span>
               <p className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200/60 dark:border-slate-700/60">
-                Connected via Meta WhatsApp Cloud API. Supports text messages, templates, and webhook delivery status.
+                WhatsApp Connected. Supports text messages, templates, and real-time delivery status updates.
               </p>
             </div>
           </div>
@@ -1322,7 +1322,7 @@ function InboxContent() {
 
               <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-rose-900 dark:text-rose-200 space-y-1.5">
                 <div className="font-semibold text-xs flex items-center gap-1.5">
-                  <span>Meta Cloud API Diagnosis:</span>
+                  <span>Delivery Details:</span>
                 </div>
                 <p className="leading-relaxed text-[11px] font-sans">
                   {errorModal.errorMessage}
@@ -1335,12 +1335,12 @@ function InboxContent() {
                 </span>
                 <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
                   {errorModal.errorCode === 133010 || errorModal.errorType === "phone_registration_required" || errorModal.errorType === "registration"
-                    ? "The phone number is not registered on WhatsApp Business Platform. Complete the 6-digit two-step verification PIN registration in Settings to enable messaging."
+                    ? "This phone number is not registered yet. Complete the 6-digit two-step verification PIN registration in Settings to enable messaging."
                     : errorModal.errorCode === 131047 || errorModal.errorCode === 131030 || errorModal.errorType === "window_closed"
-                    ? "Customer 24h service window has expired. Outside this window, Meta policy requires sending an approved Template message (e.g. 'hello_world') to re-engage with the customer."
+                    ? "Customer 24h service window has expired. Outside this window, WhatsApp requires sending an approved Template message (e.g. 'hello_world') to re-engage with the customer."
                     : errorModal.errorCode === 190
-                    ? "Meta Access Token has expired. Regenerate your token in Meta Business Manager and update Settings."
-                    : "Check your WhatsApp API connection in Settings and verify your Meta Business Portfolio status."}
+                    ? "Your WhatsApp connection has expired. Reconnect WhatsApp in Settings to restore messaging."
+                    : "Check your WhatsApp Business Account connection in Settings and verify your phone number status."}
                 </p>
               </div>
             </div>
@@ -1383,7 +1383,7 @@ function InboxContent() {
             </div>
 
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              To initiate a business conversation outside an active 24h customer window, Meta requires dispatching an approved HSM template ping.
+              To start a conversation outside an active 24h customer window, WhatsApp requires sending an approved template message.
             </p>
 
             {newChatError && (

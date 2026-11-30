@@ -91,10 +91,14 @@ function SettingsContent() {
   // General & Webhook State
   const [verifyToken, setVerifyToken] = useState("wafilow_webhook_token_secure_9921");
   const [appId, setAppId] = useState("3356483501181888");
-  const [configId, setConfigId] = useState("2934849833375100");
+  const [configId, setConfigId] = useState<string | null>(null);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [apiVersion, setApiVersion] = useState("v24.0");
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
+
+  const isEmbeddedSignupConfigured = Boolean(configId && configId.trim().length > 0);
+  const showMissingConfigError = configLoaded && !isEmbeddedSignupConfigured;
 
   // Save states
   const [isSavingProd, setIsSavingProd] = useState(false);
@@ -151,14 +155,14 @@ function SettingsContent() {
   const applyConfigData = useCallback((data: {
     verifyToken?: string;
     appId?: string;
-    configId?: string;
+    configId?: string | null;
     apiVersion?: string;
     production?: ConnectionDetails;
     sandbox?: ConnectionDetails;
   }) => {
     if (data.verifyToken) setVerifyToken(data.verifyToken);
     if (data.appId) setAppId(data.appId);
-    if (data.configId) setConfigId(data.configId);
+    setConfigId(data.configId ? String(data.configId).trim() : null);
     if (data.apiVersion) setApiVersion(data.apiVersion);
 
     // Populate Production
@@ -219,8 +223,10 @@ function SettingsContent() {
           refreshGlobalStatus(true);
         }
       }
-    } catch (err) {
+      } catch (err) {
       console.warn("Could not load WhatsApp config:", err);
+    } finally {
+      setConfigLoaded(true);
     }
   }, [applyConfigData, refreshGlobalStatus]);
 
@@ -237,6 +243,8 @@ function SettingsContent() {
         }
       } catch (err) {
         console.warn("Could not load WhatsApp config:", err);
+      } finally {
+        if (!ignore) setConfigLoaded(true);
       }
     }
     init();
@@ -245,8 +253,15 @@ function SettingsContent() {
     };
   }, [applyConfigData]);
 
-  // Launch Meta Embedded Signup for Production
+  // Launch WhatsApp connection onboarding for Production
   const handleLaunchEmbeddedSignup = async () => {
+    if (!isEmbeddedSignupConfigured || !configId) {
+      setSignupError(
+        "WhatsApp connection setup is currently unavailable. Please contact your workspace administrator or try again later."
+      );
+      return;
+    }
+
     setIsLaunchingSignup(true);
     setSignupError(null);
     setSignupSuccess(null);
@@ -259,7 +274,7 @@ function SettingsContent() {
       });
 
       if (!signupResult?.code) {
-        throw new Error("No authorization code received from Meta Embedded Signup.");
+        throw new Error("Connection Failed. WhatsApp authorization was not completed.");
       }
 
       const res = await fetch("/api/whatsapp/embedded-signup", {
@@ -277,17 +292,17 @@ function SettingsContent() {
 
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Failed to finalize WhatsApp connection with Meta.");
+        throw new Error(data.error || "Connection Failed. Unable to finalize your WhatsApp connection.");
       }
 
       setSignupSuccess(
         data.isCoexistence
-          ? "Production WhatsApp Business Account connected with Business App Coexistence active!"
-          : "Production WhatsApp Business Account successfully connected!"
+          ? "WhatsApp Connected! Your WhatsApp Business Account and mobile app are synced with Wafilow."
+          : "WhatsApp Connected! Your WhatsApp Business Account is active."
       );
       await loadConfigurations();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to complete Meta Embedded Signup";
+      const msg = err instanceof Error ? err.message : "Connection Failed.";
       setSignupError(msg);
     } finally {
       setIsLaunchingSignup(false);
@@ -383,12 +398,12 @@ function SettingsContent() {
       const data = await res.json();
 
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Production connection verification failed.");
+        throw new Error(data.error || "Connection Failed. Could not verify your WhatsApp connection.");
       }
 
       setProdDiagnostic({
         success: true,
-        message: data.message || "Meta Cloud API connection verified successfully.",
+        message: "WhatsApp Connected. Your phone number is verified and ready.",
         details: {
           verifiedName: data.phoneStatus?.verifiedName,
           displayPhoneNumber: data.phoneStatus?.displayPhoneNumber,
@@ -403,13 +418,13 @@ function SettingsContent() {
 
       await loadConfigurations();
     } catch (err: unknown) {
-      setProdDiagnosticError(err instanceof Error ? err.message : "Diagnostic check failed");
+      setProdDiagnosticError(err instanceof Error ? err.message : "Connection Failed");
     } finally {
       setIsTestingProd(false);
     }
   };
 
-  // Submit Cloud API Phone Registration with 6-digit PIN
+  // Submit Phone Registration with 6-digit PIN
   const handleRegisterPhone = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanPin = regPin.trim();
@@ -431,10 +446,10 @@ function SettingsContent() {
 
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Meta registration failed. Please verify your 6-digit PIN and try again.");
+        throw new Error(data.error || "Phone registration failed. Please verify your 6-digit PIN and try again.");
       }
 
-      setRegSuccess(data.message || "WhatsApp phone number successfully registered with Meta Cloud API!");
+      setRegSuccess("Phone Number successfully registered and ready for WhatsApp messaging.");
       setRegPin("");
       setProdIsPendingRegistration(false);
       setProdLastError(null);
@@ -457,12 +472,12 @@ function SettingsContent() {
       const data = await res.json();
 
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Sandbox connection verification failed.");
+        throw new Error(data.error || "Connection Failed. Could not verify sandbox connection.");
       }
 
       setSandDiagnostic({
         success: true,
-        message: data.message || "Sandbox test connection verified successfully with Meta.",
+        message: "Sandbox test connection verified successfully.",
         details: {
           verifiedName: data.phoneStatus?.verifiedName,
           displayPhoneNumber: data.phoneStatus?.displayPhoneNumber,
@@ -524,7 +539,7 @@ function SettingsContent() {
   return (
     <AppLayout
       title="Settings"
-      subtitle="Manage WhatsApp Cloud API connections and Sandbox testing"
+      subtitle="Manage your WhatsApp Business Account connection and test environment"
     >
       <div className="max-w-6xl mx-auto space-y-8 pb-16">
         {/* Page Header */}
@@ -536,7 +551,7 @@ function SettingsContent() {
               </span>
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-              WhatsApp API & Sandbox Settings
+              WhatsApp Business & Sandbox Settings
             </h1>
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
               Independent connections for Production and Sandbox testing. Production data and credentials are completely isolated.
@@ -624,14 +639,14 @@ function SettingsContent() {
                   <div>
                     <div className="flex items-center gap-2">
                       <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                        Production WhatsApp Cloud API
+                        WhatsApp Business Account
                       </h2>
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#5938F5]/10 text-[#5938F5] border border-[#5938F5]/20">
                         LIVE BUSINESS
                       </span>
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      Messages dispatched here go directly to real customers via your verified WhatsApp Business phone.
+                      Messages dispatched here go directly to real customers via your verified WhatsApp Business phone number.
                     </p>
                   </div>
                 </div>
@@ -640,7 +655,7 @@ function SettingsContent() {
                   {isProdConfigured ? (
                     <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                      Connected & Ready
+                      WhatsApp Connected
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
@@ -654,7 +669,7 @@ function SettingsContent() {
               {/* Active Connection Info */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-5">
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Display Phone Number</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Phone Number</div>
                   <div className="text-sm font-semibold text-slate-900 dark:text-white mt-1 truncate">
                     {prodDisplayPhone
                       ? `${prodDisplayPhone}${prodVerifiedName ? ` (${prodVerifiedName})` : ""}`
@@ -672,14 +687,14 @@ function SettingsContent() {
                 </div>
 
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">WABA ID</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">WhatsApp Business Account</div>
                   <div className="text-sm font-mono text-slate-900 dark:text-white mt-1 truncate">
                     {prodWabaId || "—"}
                   </div>
                 </div>
 
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Connection State</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Connection Status</div>
                   <div className="text-sm font-semibold capitalize text-slate-900 dark:text-white mt-1">
                     {prodStatus}
                   </div>
@@ -691,7 +706,7 @@ function SettingsContent() {
                 </div>
               </div>
 
-              {/* Action Required: Cloud API Registration Alert Banner */}
+              {/* Action Required: Phone Registration Alert Banner */}
               {(prodIsPendingRegistration || (prodLastError && (prodLastError.includes("133010") || prodLastError.toLowerCase().includes("registration")))) && (
                 <div className="mt-5 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
                   <div className="flex items-start gap-3">
@@ -700,10 +715,10 @@ function SettingsContent() {
                     </div>
                     <div>
                       <div className="font-bold text-amber-900 dark:text-amber-100 flex items-center gap-2">
-                        <span>Action Required: Phone Number Not Registered for Cloud API (Error 133010)</span>
+                        <span>Action Required: Complete Phone Number Registration</span>
                       </div>
                       <p className="text-amber-700 dark:text-amber-300 mt-0.5 leading-relaxed">
-                        Meta requires an explicit registration call with your 6-digit two-step verification PIN before this phone number can send or receive messages.
+                        WhatsApp requires completing registration with your 6-digit two-step verification PIN before this phone number can send or receive messages.
                       </p>
                     </div>
                   </div>
@@ -722,20 +737,34 @@ function SettingsContent() {
                 </div>
               )}
 
+              {showMissingConfigError && (
+                <div className="mt-5 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>WhatsApp Setup Temporarily Unavailable:</strong> Workspace onboarding is not configured yet. Please contact your administrator to complete setup.
+                  </span>
+                </div>
+              )}
+
               {/* Action Buttons */}
               <div className="flex flex-wrap items-center gap-3 mt-6 pt-5 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={handleLaunchEmbeddedSignup}
-                  disabled={isLaunchingSignup}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] text-white font-medium text-xs transition-colors cursor-pointer shadow-xs disabled:opacity-50"
+                  disabled={isLaunchingSignup || !isEmbeddedSignupConfigured}
+                  title={
+                    !isEmbeddedSignupConfigured
+                      ? "WhatsApp onboarding is temporarily unavailable"
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] text-white font-medium text-xs transition-colors cursor-pointer shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isLaunchingSignup ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Sparkles className="w-3.5 h-3.5" />
                   )}
-                  {isProdConfigured ? "Reconnect Meta Embedded Signup" : "Connect via Meta Embedded Signup"}
+                  {isProdConfigured ? "Reconnect WhatsApp" : "Connect WhatsApp"}
                 </button>
 
                 <button
@@ -749,7 +778,7 @@ function SettingsContent() {
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/40 hover:bg-violet-100 dark:hover:bg-violet-900/40 text-[#5938F5] dark:text-violet-300 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <KeyRound className="w-3.5 h-3.5" />
-                  Register Phone for Cloud API
+                  Register Phone Number
                 </button>
 
                 <button
@@ -763,7 +792,7 @@ function SettingsContent() {
                   ) : (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                   )}
-                  Run Meta Diagnostic Check
+                  Check Connection Status
                 </button>
 
                 <button
@@ -786,13 +815,13 @@ function SettingsContent() {
                       </div>
                       <div>
                         <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                          Register Phone Number for Meta Cloud API
+                          Register WhatsApp Phone Number
                           <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-300">
                             Required Step
                           </span>
                         </h3>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                          Meta requires an explicit Cloud API registration with your 6-digit two-step verification PIN before this number can send or receive messages.
+                          WhatsApp requires completing phone registration with your 6-digit two-step verification PIN before this number can send or receive messages.
                         </p>
                       </div>
                     </div>
@@ -837,7 +866,7 @@ function SettingsContent() {
                         Two-Step Verification 6-Digit PIN
                       </label>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2 leading-relaxed">
-                        Enter your 6-digit PIN. If you already created a PIN in Meta WhatsApp Manager (under Two-Step Verification), enter the same PIN. If you have not set one yet, this 6-digit PIN sets your Cloud API two-step verification code.
+                        Enter your 6-digit PIN. If you already created a two-step verification PIN in WhatsApp Manager, enter the same PIN. Otherwise, this 6-digit PIN sets your verification code.
                       </p>
                       <div className="relative max-w-xs">
                         <input
@@ -895,7 +924,7 @@ function SettingsContent() {
                         {isRegistering ? (
                           <>
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            Registering with Meta Cloud API...
+                            Registering Phone Number...
                           </>
                         ) : (
                           <>
@@ -917,7 +946,7 @@ function SettingsContent() {
                         Cancel
                       </button>
                       <div className="text-[11px] text-slate-400 ml-auto hidden sm:block">
-                        Meta rate limit: 10 requests / 72h.
+                        Rate limit: 10 requests / 72h.
                       </div>
                     </div>
                   </form>
@@ -1135,11 +1164,11 @@ function SettingsContent() {
               <div className="mt-5 p-4 rounded-xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50 space-y-3">
                 <div className="text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
                   <Info className="w-4 h-4 text-amber-600 shrink-0" />
-                  How to get your Meta WhatsApp Sandbox credentials:
+                  How to set up your WhatsApp Sandbox credentials:
                 </div>
                 <ol className="text-xs text-amber-800/90 dark:text-amber-300/90 space-y-1.5 list-decimal pl-4">
                   <li>
-                    Open your <a href="https://developers.facebook.com/apps" target="_blank" rel="noreferrer" className="underline font-semibold hover:text-amber-900">Meta for Developers Console</a> and select your App (ID: {appId}).
+                    Open your <a href="https://developers.facebook.com/apps" target="_blank" rel="noreferrer" className="underline font-semibold hover:text-amber-900">WhatsApp Developer Portal</a> and select your test app.
                   </li>
                   <li>
                     In the left navigation sidebar, select <strong>WhatsApp</strong> → <strong>API Setup</strong>.
@@ -1148,10 +1177,10 @@ function SettingsContent() {
                     Copy the <strong>Phone number ID</strong> and <strong>WhatsApp Business Account ID</strong>.
                   </li>
                   <li>
-                    Copy the <strong>Temporary access token</strong> (note: Meta temporary tokens expire after 24 hours, or you can supply a System User token).
+                    Copy the <strong>Temporary access token</strong> (temporary tokens expire after 24 hours, or you can supply a System User token).
                   </li>
                   <li>
-                    Under the <strong>&quot;To&quot;</strong> dropdown in Meta console, add your personal phone number to the verified recipient whitelist (Meta sandbox only allows messaging pre-approved numbers).
+                    Under the <strong>&quot;To&quot;</strong> dropdown, add your test phone number to the verified recipient allowlist (sandbox mode only allows messaging approved test numbers).
                   </li>
                 </ol>
               </div>
@@ -1295,11 +1324,11 @@ function SettingsContent() {
                 <div className="flex items-center gap-2">
                   <Globe className="w-5 h-5 text-[#5938F5]" />
                   <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    Meta Webhook Configuration
+                    Webhook Configuration
                   </h2>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Configure this endpoint in your Meta App Dashboard under WhatsApp → Configuration. Both production and sandbox webhook events are processed automatically.
+                  Configure this callback URL and verify token to receive real-time messages and delivery updates. Both production and sandbox events are processed automatically.
                 </p>
               </div>
 
@@ -1421,7 +1450,7 @@ function SettingsContent() {
                 />
                 {testEnv === "sandbox" && (
                   <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1">
-                    * In Sandbox mode, recipient must be in your Meta Developer Console &apos;To&apos; allowlist.
+                    * In Sandbox mode, the recipient number must be added to your sandbox test allowlist.
                   </p>
                 )}
               </div>

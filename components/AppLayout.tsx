@@ -21,6 +21,7 @@ import {
   Layers,
   User,
   AlertTriangle,
+  CreditCard,
 } from "lucide-react";
 
 interface AppLayoutProps {
@@ -51,6 +52,7 @@ const navItems: NavItem[] = [
   { href: "/integrations", label: "Integrations", icon: Layers, section: "engagement" },
   { href: "/analytics", label: "Analytics", icon: BarChart3, section: "engagement" },
   { href: "/team", label: "Team", icon: UserCheck, section: "system" },
+  { href: "/billing", label: "Plan & Billing", icon: CreditCard, section: "system" },
   { href: "/settings", label: "Settings", icon: Settings, section: "system" },
   { href: "/profile", label: "Profile", icon: User, section: "system" },
 ];
@@ -268,7 +270,7 @@ export default function AppLayout({
                   CRM
                 </span>
               </div>
-              <p className="text-[11px] text-slate-500 font-medium">Meta Cloud API Hub</p>
+              <p className="text-[11px] text-slate-500 font-medium">WhatsApp Business Platform</p>
             </div>
           </Link>
 
@@ -289,10 +291,10 @@ export default function AppLayout({
               />
               <span className="font-semibold text-slate-700 dark:text-slate-300">
                 {isConfigured === null && isLoading
-                  ? "Checking API..."
+                  ? "Checking Status..."
                   : isConfigured
-                  ? "Cloud API Active"
-                  : "Meta Setup Required"}
+                  ? "WhatsApp Connected"
+                  : "Connect WhatsApp"}
               </span>
             </div>
             <ExternalLink className="w-3.5 h-3.5 text-slate-400 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors" />

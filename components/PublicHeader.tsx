@@ -72,8 +72,8 @@ export default function PublicHeader({
                 >
                   <Smartphone className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                   <div>
-                    <div className="text-xs font-bold text-white">Coexistence Bridge</div>
-                    <div className="text-[11px] text-slate-400">Use mobile app and Cloud API together</div>
+                    <div className="text-xs font-bold text-white">Mobile &amp; Web Sync</div>
+                    <div className="text-[11px] text-slate-400">Use your phone app and Wafilow together</div>
                   </div>
                 </Link>
                 <Link
@@ -82,8 +82,8 @@ export default function PublicHeader({
                 >
                   <FileText className="w-4 h-4 text-violet-400 shrink-0 mt-0.5" />
                   <div>
-                    <div className="text-xs font-bold text-white">HSM Templates</div>
-                    <div className="text-[11px] text-slate-400">Meta-approved notification templates</div>
+                    <div className="text-xs font-bold text-white">Message Templates</div>
+                    <div className="text-[11px] text-slate-400">Pre-approved WhatsApp notifications</div>
                   </div>
                 </Link>
                 <Link
@@ -187,15 +187,15 @@ export default function PublicHeader({
                   href="/privacy-policy"
                   className="block p-2.5 rounded-xl hover:bg-slate-800/70 transition-colors"
                 >
-                  <div className="text-xs font-bold text-white">Meta Compliance & Privacy</div>
-                  <div className="text-[11px] text-slate-400">Official Graph API policies</div>
+                  <div className="text-xs font-bold text-white">Compliance &amp; Privacy</div>
+                  <div className="text-[11px] text-slate-400">WhatsApp Business data policies</div>
                 </Link>
                 <Link
                   href="/data-deletion"
                   className="block p-2.5 rounded-xl hover:bg-slate-800/70 transition-colors"
                 >
-                  <div className="text-xs font-bold text-white">Data Deletion Callback</div>
-                  <div className="text-[11px] text-slate-400">Meta platform compliance endpoint</div>
+                  <div className="text-xs font-bold text-white">Data Deletion</div>
+                  <div className="text-[11px] text-slate-400">Account &amp; data removal requests</div>
                 </Link>
               </div>
             )}

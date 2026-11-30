@@ -1,24 +1,27 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
-import AdminLayout from "@/components/AdminLayout";
+import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import AdminLayout from "@/components/AdminLayout";
+import { AdminAlert } from "@/components/admin/AdminUI";
+import { formatCurrency } from "@/lib/currency";
 import {
   Building2,
   Users,
   MessageSquare,
-  ShieldCheck,
-  RefreshCw,
-  Server,
-  ArrowUpRight,
-  AlertTriangle,
-  CreditCard,
   Smartphone,
-  TrendingUp,
-  Wrench,
+  CreditCard,
+  Clock,
+  RefreshCw,
+  ArrowUpRight,
+  CheckCircle2,
+  XCircle,
 } from "lucide-react";
 
 interface DashboardMetrics {
+  currency: string;
+  cached?: boolean;
+  timestamp: string;
   organizations: {
     total: number;
     active: number;
@@ -45,9 +48,20 @@ interface DashboardMetrics {
     disconnected: number;
     error: number;
   };
+  trials: {
+    active: number;
+    expiringSoon: number;
+    expired: number;
+    converted: number;
+  };
   subscriptions: {
     plans: Record<string, number>;
+    currency: string;
+    estimatedMRRPaise: number;
     estimatedMRR: number;
+    mrrByCurrency: Record<string, number>;
+    foreignCurrencyMrr: Record<string, number>;
+    hasLegacyForeignCurrency: boolean;
   };
 }
 
@@ -56,17 +70,22 @@ export default function AdminDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
+  const loadMetrics = useCallback(async (forceRefresh = false) => {
+    setLoading(true);
+    setError(null);
     try {
-      const res = await fetch("/api/admin/dashboard/stats");
-      if (!res.ok) {
-        throw new Error("Failed to load platform metrics.");
-      }
+      const url = forceRefresh
+        ? "/api/admin/dashboard/stats?refresh=1"
+        : "/api/admin/dashboard/stats";
+      const res = await fetch(url, { cache: "no-store" });
       const data = await res.json();
-      setMetrics(data);
-      setError(null);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Error loading dashboard");
+      if (res.ok && data.success) {
+        setMetrics(data);
+      } else {
+        setError(data.error || "Failed to load platform metrics.");
+      }
+    } catch {
+      setError("Network error while loading platform metrics.");
     } finally {
       setLoading(false);
     }
@@ -75,355 +94,323 @@ export default function AdminDashboardPage() {
   useEffect(() => {
     let active = true;
     Promise.resolve().then(() => {
-      if (active) {
-        loadData();
-      }
+      if (active) loadMetrics(false);
     });
     return () => {
       active = false;
     };
-  }, [loadData]);
+  }, [loadMetrics]);
 
-  const handleRefresh = () => {
-    setLoading(true);
-    loadData();
-  };
-
-  const deliveryRate =
-    metrics?.messaging && metrics.messaging.sentThisMonth > 0
-      ? Math.min(
-          100,
-          Math.round(
-            ((metrics.messaging.delivered + metrics.messaging.read) /
-              Math.max(1, metrics.messaging.sentThisMonth)) *
-              100
-          )
-        )
-      : 100;
+  const totalPlans = metrics
+    ? Object.values(metrics.subscriptions.plans).reduce((acc, v) => acc + v, 0)
+    : 0;
 
   return (
     <AdminLayout
-      title="Platform Operations Center"
-      subtitle="Super Admin governance, cross-tenant telemetry, WhatsApp health, and MRR metrics"
+      title="Platform Overview"
+      subtitle="Live multi-tenant organizations, 7-day trials, INR recurring revenue, and WhatsApp Cloud API throughput"
       action={
-        <button
-          type="button"
-          onClick={handleRefresh}
-          disabled={loading}
-          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-          <span>Refresh Metrics</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => loadMetrics(true)}
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-orange-600" : ""}`} />
+            Refresh
+          </button>
+          <Link
+            href="/admin/subscriptions"
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-700 text-white transition-colors"
+          >
+            <CreditCard className="w-3.5 h-3.5" />
+            Manage Plans
+          </Link>
+        </div>
       }
     >
       {error && (
-        <div className="p-4 rounded-xl bg-rose-950/60 border border-rose-800/80 text-rose-300 text-xs flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
-          <span>{error}</span>
-        </div>
+        <AdminAlert variant="error" message={error} onDismiss={() => setError(null)} />
       )}
 
-      {/* KPI Stats Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Organizations */}
-        <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-xs font-semibold uppercase tracking-wider">Organizations</span>
-            <Building2 className="w-4 h-4 text-indigo-400" />
-          </div>
-          <div className="text-2xl font-bold text-white">
-            {loading ? "..." : metrics?.organizations.total.toLocaleString()}
-          </div>
-          <div className="text-[11px] text-slate-400 flex items-center gap-2">
-            <span className="text-emerald-400 font-medium">
-              {metrics?.organizations.active ?? 0} active
-            </span>
-            <span>•</span>
-            <span className="text-rose-400 font-medium">
-              {metrics?.organizations.suspended ?? 0} suspended
-            </span>
-          </div>
+      {loading && !metrics ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div
+              key={i}
+              className="h-32 rounded-xl border border-slate-200 bg-slate-50/70 p-5 animate-pulse space-y-3"
+            >
+              <div className="h-3 w-24 rounded bg-slate-200" />
+              <div className="h-7 w-32 rounded bg-slate-200" />
+              <div className="h-3 w-40 rounded bg-slate-100" />
+            </div>
+          ))}
         </div>
+      ) : metrics ? (
+        <div className="space-y-6">
+          {/* Primary KPI Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* INR MRR */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-white space-y-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Est. Monthly Revenue ({metrics.subscriptions.currency})</span>
+                <CreditCard className="w-4 h-4 text-orange-600" />
+              </div>
+              <div className="text-2xl font-bold text-slate-900 tabular-nums tracking-tight">
+                {formatCurrency(
+                  metrics.subscriptions.estimatedMRRPaise,
+                  metrics.subscriptions.currency
+                )}
+              </div>
+              <div className="text-xs text-slate-500 pt-2 border-t border-slate-100">
+                {metrics.subscriptions.hasLegacyForeignCurrency ? (
+                  <span className="text-amber-700 font-medium">
+                    + Legacy:{" "}
+                    {Object.entries(metrics.subscriptions.foreignCurrencyMrr)
+                      .map(([curr, amt]) => formatCurrency(amt, curr))
+                      .join(", ")}
+                  </span>
+                ) : (
+                  <span>Excludes unpaid trials & suspended tenants</span>
+                )}
+              </div>
+            </div>
 
-        {/* Customer Accounts */}
-        <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-xs font-semibold uppercase tracking-wider">Customers</span>
-            <Users className="w-4 h-4 text-emerald-400" />
-          </div>
-          <div className="text-2xl font-bold text-white">
-            {loading ? "..." : metrics?.users.customers.toLocaleString()}
-          </div>
-          <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
-            <span className="text-slate-300 font-medium">{metrics?.users.total ?? 0} total accounts</span>
-            <span>({metrics?.users.active ?? 0} active)</span>
-          </div>
-        </div>
+            {/* Active Trials */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-white space-y-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>7-Day Free Trials</span>
+                <Clock className="w-4 h-4 text-amber-600" />
+              </div>
+              <div className="text-2xl font-bold text-slate-900 tabular-nums tracking-tight">
+                {metrics.trials.active.toLocaleString("en-IN")}
+                <span className="text-xs font-normal text-slate-500 ml-1.5">active</span>
+              </div>
+              <div className="text-xs text-slate-500 pt-2 border-t border-slate-100 flex items-center gap-2 tabular-nums">
+                <span className="text-amber-700 font-medium">
+                  {metrics.trials.expiringSoon} ending ≤3d
+                </span>
+                <span>·</span>
+                <span>{metrics.trials.expired} expired</span>
+                <span>·</span>
+                <span className="text-emerald-700">{metrics.trials.converted} paid</span>
+              </div>
+            </div>
 
-        {/* Monthly Messages & Delivery */}
-        <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-xs font-semibold uppercase tracking-wider">Month Messages</span>
-            <MessageSquare className="w-4 h-4 text-sky-400" />
-          </div>
-          <div className="text-2xl font-bold text-white">
-            {loading ? "..." : metrics?.messaging.sentThisMonth.toLocaleString()}
-          </div>
-          <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
-            <span className="text-emerald-400 font-medium">{deliveryRate}% delivery rate</span>
-            <span>•</span>
-            <span>{metrics?.messaging.totalAllTime.toLocaleString()} total</span>
-          </div>
-        </div>
+            {/* Organizations */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-white space-y-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Organizations</span>
+                <Building2 className="w-4 h-4 text-slate-500" />
+              </div>
+              <div className="text-2xl font-bold text-slate-900 tabular-nums tracking-tight">
+                {metrics.organizations.total.toLocaleString("en-IN")}
+              </div>
+              <div className="text-xs text-slate-500 pt-2 border-t border-slate-100 flex items-center gap-2 tabular-nums">
+                <span className="text-emerald-700 font-medium">
+                  {metrics.organizations.active} active
+                </span>
+                <span>·</span>
+                <span className={metrics.organizations.suspended > 0 ? "text-rose-600 font-medium" : ""}>
+                  {metrics.organizations.suspended} suspended
+                </span>
+              </div>
+            </div>
 
-        {/* Estimated MRR */}
-        <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-xs font-semibold uppercase tracking-wider">Estimated MRR</span>
-            <TrendingUp className="w-4 h-4 text-amber-400" />
+            {/* Customers */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-white space-y-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Customer Accounts</span>
+                <Users className="w-4 h-4 text-slate-500" />
+              </div>
+              <div className="text-2xl font-bold text-slate-900 tabular-nums tracking-tight">
+                {metrics.users.total.toLocaleString("en-IN")}
+              </div>
+              <div className="text-xs text-slate-500 pt-2 border-t border-slate-100 flex items-center gap-2 tabular-nums">
+                <span>{metrics.users.customers} customers</span>
+                <span>·</span>
+                <span>{metrics.users.active} active</span>
+              </div>
+            </div>
           </div>
-          <div className="text-2xl font-bold text-emerald-400">
-            ${loading ? "..." : (metrics?.subscriptions.estimatedMRR ?? 0).toLocaleString()}
-          </div>
-          <div className="text-[11px] text-slate-400">Across active organization subscriptions</div>
-        </div>
-      </div>
 
-      {/* Main Grid: WhatsApp Overview & Subscription Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Left Column (2 Cols): WhatsApp Health & Message Delivery */}
-        <div className="lg:col-span-2 space-y-6">
-          {/* WhatsApp Fleet Health */}
-          <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-              <div className="flex items-center gap-2">
-                <Smartphone className="w-4 h-4 text-emerald-400" />
-                <h2 className="text-sm font-bold text-white uppercase tracking-wider">
-                  WhatsApp Cloud API Fleet Status
+          {/* Secondary Row: Messaging + WhatsApp Fleet + Plan Distribution */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Messaging Throughput */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-white space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <MessageSquare className="w-4 h-4 text-slate-500" />
+                  Messaging Volume
                 </h2>
-              </div>
-              <Link
-                href="/admin/whatsapp"
-                className="text-xs font-medium text-amber-400 hover:text-amber-300 flex items-center gap-1 transition-colors"
-              >
-                <span>View All Connections</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </Link>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-1">
-                <span className="text-[10px] font-semibold text-slate-400 uppercase">Configured</span>
-                <div className="text-xl font-bold text-slate-200">
-                  {metrics?.whatsapp.total ?? 0}
-                </div>
-                <span className="text-[10px] text-slate-500 block">Total WABA links</span>
+                <span className="text-xs text-slate-400 tabular-nums">All workspaces</span>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-emerald-950/30 border border-emerald-800/40 space-y-1">
-                <span className="text-[10px] font-semibold text-emerald-400 uppercase">Connected</span>
-                <div className="text-xl font-bold text-emerald-300">
-                  {metrics?.whatsapp.connected ?? 0}
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200/70">
+                  <div className="text-[11px] text-slate-500 font-medium">This Month</div>
+                  <div className="text-xl font-bold text-slate-900 tabular-nums mt-1">
+                    {metrics.messaging.sentThisMonth.toLocaleString("en-IN")}
+                  </div>
                 </div>
-                <span className="text-[10px] text-emerald-500 block">Ready to transmit</span>
+                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200/70">
+                  <div className="text-[11px] text-slate-500 font-medium">All-Time</div>
+                  <div className="text-xl font-bold text-slate-900 tabular-nums mt-1">
+                    {metrics.messaging.totalAllTime.toLocaleString("en-IN")}
+                  </div>
+                </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-1">
-                <span className="text-[10px] font-semibold text-slate-400 uppercase">Disconnected</span>
-                <div className="text-xl font-bold text-slate-400">
-                  {metrics?.whatsapp.disconnected ?? 0}
+              <div className="space-y-2 text-xs pt-2 border-t border-slate-100 tabular-nums">
+                <div className="flex justify-between">
+                  <span className="text-slate-500 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    Delivered / Read
+                  </span>
+                  <span className="font-semibold text-slate-900">
+                    {(metrics.messaging.delivered + metrics.messaging.read).toLocaleString("en-IN")}
+                  </span>
                 </div>
-                <span className="text-[10px] text-slate-500 block">Not configured</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-rose-950/30 border border-rose-800/40 space-y-1">
-                <span className="text-[10px] font-semibold text-rose-400 uppercase">Degraded</span>
-                <div className="text-xl font-bold text-rose-400">
-                  {metrics?.whatsapp.error ?? 0}
+                <div className="flex justify-between">
+                  <span className="text-slate-500 flex items-center gap-1.5">
+                    <XCircle className="w-3.5 h-3.5 text-rose-500" />
+                    Failed Deliveries
+                  </span>
+                  <span className="font-semibold text-rose-600">
+                    {metrics.messaging.failed.toLocaleString("en-IN")}
+                  </span>
                 </div>
-                <span className="text-[10px] text-rose-500 block">Needs attention</span>
               </div>
             </div>
 
-            {/* Delivery Stats Bar */}
-            <div className="pt-2 space-y-2">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span className="font-semibold text-slate-300">Outbound Delivery Breakdown (All Time)</span>
-                <span>{metrics?.messaging.totalAllTime.toLocaleString()} total messages</span>
+            {/* WhatsApp Connections Fleet */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-white space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Smartphone className="w-4 h-4 text-slate-500" />
+                  WhatsApp Cloud API Fleet
+                </h2>
+                <Link
+                  href="/admin/whatsapp"
+                  className="text-xs font-semibold text-orange-600 hover:text-orange-700 inline-flex items-center gap-0.5"
+                >
+                  Inspect
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </Link>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
-                <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800">
-                  <div className="text-slate-400 text-[10px] uppercase font-semibold">Sent</div>
-                  <div className="text-sm font-bold text-slate-200 mt-0.5">
-                    {metrics?.messaging.sentThisMonth.toLocaleString() ?? 0}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800">
-                  <div className="text-emerald-400 text-[10px] uppercase font-semibold">Delivered</div>
-                  <div className="text-sm font-bold text-emerald-300 mt-0.5">
-                    {metrics?.messaging.delivered.toLocaleString() ?? 0}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800">
-                  <div className="text-sky-400 text-[10px] uppercase font-semibold">Read</div>
-                  <div className="text-sm font-bold text-sky-300 mt-0.5">
-                    {metrics?.messaging.read.toLocaleString() ?? 0}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800">
-                  <div className="text-rose-400 text-[10px] uppercase font-semibold">Failed</div>
-                  <div className="text-sm font-bold text-rose-300 mt-0.5">
-                    {metrics?.messaging.failed.toLocaleString() ?? 0}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
 
-          {/* System Security & Guardrails */}
-          <div className="p-5 rounded-2xl bg-amber-950/15 border border-amber-900/40 flex items-start gap-3">
-            <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-1 text-xs text-amber-200/90">
-              <span className="font-semibold text-amber-300 block">
-                Platform Security Invariants Active
-              </span>
-              <p>
-                Strict server-side role validation (<code className="text-amber-200 font-mono">requireSuperAdmin</code>) enforces isolation. Normal customer registration cannot elevate to administrator privilege. Access tokens and cryptographic keys are encrypted and zero raw secrets are exposed.
+              <div className="grid grid-cols-3 gap-2.5 text-center">
+                <div className="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200/70">
+                  <div className="text-lg font-bold text-emerald-700 tabular-nums">
+                    {metrics.whatsapp.connected}
+                  </div>
+                  <div className="text-[11px] font-medium text-emerald-800 mt-0.5">Connected</div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200/70">
+                  <div className="text-lg font-bold text-slate-700 tabular-nums">
+                    {metrics.whatsapp.disconnected}
+                  </div>
+                  <div className="text-[11px] font-medium text-slate-500 mt-0.5">Idle</div>
+                </div>
+                <div className="p-3 rounded-lg bg-rose-50/70 border border-rose-200/70">
+                  <div className="text-lg font-bold text-rose-700 tabular-nums">
+                    {metrics.whatsapp.error}
+                  </div>
+                  <div className="text-[11px] font-medium text-rose-800 mt-0.5">Errors</div>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-500 leading-relaxed pt-2 border-t border-slate-100">
+                Total provisioned WhatsApp connections:{" "}
+                <strong className="text-slate-900 tabular-nums">{metrics.whatsapp.total}</strong>.
+                Credentials are encrypted at rest and never exposed in admin views.
               </p>
             </div>
-          </div>
-        </div>
 
-        {/* Right Column (1 Col): Subscription Breakdown & Quick Actions */}
-        <div className="space-y-6">
-          {/* Plan Distribution */}
-          <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-              <div className="flex items-center gap-2">
-                <CreditCard className="w-4 h-4 text-indigo-400" />
-                <h2 className="text-sm font-bold text-white uppercase tracking-wider">
-                  Subscription Plans
+            {/* Subscription Plan Distribution */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-white space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-slate-500" />
+                  Plan Distribution
                 </h2>
+                <Link
+                  href="/admin/subscriptions"
+                  className="text-xs font-semibold text-orange-600 hover:text-orange-700 inline-flex items-center gap-0.5"
+                >
+                  Catalog
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </Link>
               </div>
-              <Link
-                href="/admin/subscriptions"
-                className="text-xs font-medium text-amber-400 hover:text-amber-300 flex items-center gap-1 transition-colors"
-              >
-                <span>Manage</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </Link>
-            </div>
 
-            <div className="space-y-2.5">
-              {[
-                { key: "free", label: "Free Tier", price: "$0/mo" },
-                { key: "starter", label: "Starter", price: "$29/mo" },
-                { key: "growth", label: "Growth", price: "$79/mo" },
-                { key: "pro", label: "Pro", price: "$199/mo" },
-                { key: "enterprise", label: "Enterprise", price: "$499/mo" },
-              ].map((tier) => {
-                const count = metrics?.subscriptions.plans[tier.key] || 0;
-                return (
-                  <div
-                    key={tier.key}
-                    className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/60 border border-slate-800 text-xs"
-                  >
-                    <div>
-                      <span className="font-semibold text-slate-200 capitalize">{tier.label}</span>
-                      <span className="text-[10px] text-slate-500 ml-2 font-mono">{tier.price}</span>
-                    </div>
-                    <span className="px-2 py-0.5 rounded font-mono font-bold bg-slate-800 text-slate-300">
-                      {count} {count === 1 ? "org" : "orgs"}
-                    </span>
-                  </div>
-                );
-              })}
+              <div className="space-y-3">
+                {Object.entries(metrics.subscriptions.plans)
+                  .filter(([, count]) => count > 0 || totalPlans === 0)
+                  .map(([tier, count]) => {
+                    const pct = totalPlans > 0 ? Math.round((count / totalPlans) * 100) : 0;
+                    return (
+                      <div key={tier} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="capitalize font-medium text-slate-700">{tier}</span>
+                          <span className="text-slate-500 tabular-nums">
+                            <strong className="text-slate-900">{count}</strong> ({pct}%)
+                          </span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-orange-500"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
             </div>
           </div>
 
-          {/* Administrative Shortcuts */}
-          <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3">
-            <h2 className="text-sm font-bold text-white uppercase tracking-wider pb-1 border-b border-slate-800/80">
-              Operations
-            </h2>
-
-            <div className="space-y-2">
+          {/* Quick Operations Navigation */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {[
+              {
+                href: "/admin/organizations",
+                title: "Manage Organizations",
+                desc: "Inspect workspaces, trials, quotas, and suspensions",
+              },
+              {
+                href: "/admin/users",
+                title: "Customer Directory",
+                desc: "Edit profiles, reset passwords securely, view audit trail",
+              },
+              {
+                href: "/admin/subscriptions",
+                title: "Plans, Trials & INR Billing",
+                desc: "Configure plan catalog, apply discounts, extend trials",
+              },
+              {
+                href: "/admin/audit-logs",
+                title: "Immutable Audit Trail",
+                desc: "Review every owner action across billing and access control",
+              },
+            ].map((item) => (
               <Link
-                href="/admin/whatsapp"
-                className="flex items-center justify-between p-3 rounded-xl bg-slate-950/60 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/50 transition-colors group"
+                key={item.href}
+                href={item.href}
+                className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 hover:bg-white hover:border-orange-300 transition-colors group"
               >
-                <div className="flex items-center gap-2.5">
-                  <Smartphone className="w-4 h-4 text-emerald-400" />
-                  <div className="text-xs text-left">
-                    <div className="font-semibold text-slate-200 group-hover:text-white">
-                      WhatsApp Fleet Overview
-                    </div>
-                    <div className="text-[10px] text-slate-400">
-                      Inspect phone numbers, WABAs, delivery telemetry
-                    </div>
-                  </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-900 group-hover:text-orange-700">
+                    {item.title}
+                  </span>
+                  <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-orange-600" />
                 </div>
-                <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-white" />
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">{item.desc}</p>
               </Link>
-
-              <Link
-                href="/admin/users"
-                className="flex items-center justify-between p-3 rounded-xl bg-slate-950/60 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/50 transition-colors group"
-              >
-                <div className="flex items-center gap-2.5">
-                  <Users className="w-4 h-4 text-emerald-400" />
-                  <div className="text-xs text-left">
-                    <div className="font-semibold text-slate-200 group-hover:text-white">
-                      Customer Directory
-                    </div>
-                    <div className="text-[10px] text-slate-400">
-                      Detailed account view, status toggling, password reset
-                    </div>
-                  </div>
-                </div>
-                <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-white" />
-              </Link>
-
-              <Link
-                href="/admin/maintenance"
-                className="flex items-center justify-between p-3 rounded-xl bg-slate-950/60 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/50 transition-colors group"
-              >
-                <div className="flex items-center gap-2.5">
-                  <Wrench className="w-4 h-4 text-amber-400 shrink-0" />
-                  <div className="text-xs text-left">
-                    <div className="font-semibold text-slate-200 group-hover:text-white">
-                      Maintenance & Rollouts
-                    </div>
-                    <div className="text-[10px] text-slate-400">
-                      Maintenance mode, registration pause & feature gates
-                    </div>
-                  </div>
-                </div>
-                <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-white shrink-0" />
-              </Link>
-
-              <Link
-                href="/admin/system"
-                className="flex items-center justify-between p-3 rounded-xl bg-slate-950/60 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/50 transition-colors group"
-              >
-                <div className="flex items-center gap-2.5">
-                  <Server className="w-4 h-4 text-amber-400 shrink-0" />
-                  <div className="text-xs text-left">
-                    <div className="font-semibold text-slate-200 group-hover:text-white">
-                      System Diagnostics
-                    </div>
-                    <div className="text-[10px] text-slate-400">
-                      Database latency, webhook health & logs
-                    </div>
-                  </div>
-                </div>
-                <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-white shrink-0" />
-              </Link>
-            </div>
+            ))}
           </div>
         </div>
-      </div>
+      ) : null}
     </AdminLayout>
   );
 }

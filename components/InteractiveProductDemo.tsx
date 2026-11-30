@@ -111,7 +111,7 @@ export default function InteractiveProductDemo() {
           </h2>
 
           <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 max-w-2xl mx-auto leading-relaxed">
-            Test the live 4-step workflow: receive inbound inquiries, inspect contact consent, respond with templates or freeform text, and verify real-time read ticks and mobile coexistence echoes.
+            Test the live 4-step workflow: receive inbound inquiries, inspect contact consent, respond with templates or freeform text, and verify real-time read ticks and mobile app sync.
           </p>
 
           <p className="text-[11px] text-slate-400 dark:text-slate-500 font-mono">
@@ -223,7 +223,7 @@ export default function InteractiveProductDemo() {
                   <MessageSquare className="w-3.5 h-3.5 text-indigo-600" />
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  Injects an incoming message via simulated Meta Webhook.
+                  Injects an incoming WhatsApp message via simulated webhook.
                 </p>
               </button>
 
@@ -235,11 +235,11 @@ export default function InteractiveProductDemo() {
                 className="w-full text-left p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-500/60 transition-all text-xs space-y-1 cursor-pointer"
               >
                 <div className="font-semibold text-slate-900 dark:text-white flex items-center justify-between">
-                  <span>Send HSM Template: appointment_confirmation</span>
+                  <span>Send Template: appointment_confirmation</span>
                   <Zap className="w-3.5 h-3.5 text-violet-600" />
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  Dispatches pre-approved Meta HSM template with dynamic parameters.
+                  Dispatches pre-approved WhatsApp message template with dynamic parameters.
                 </p>
               </button>
             </div>
@@ -254,7 +254,7 @@ export default function InteractiveProductDemo() {
                 <div>
                   <h3 className="font-bold text-sm text-slate-900 dark:text-white">Live Conversation Feed</h3>
                   <p className="text-[11px] text-slate-500 font-mono">
-                    WhatsApp Cloud API · Connected Business Account
+                    WhatsApp Connected · Business Account
                   </p>
                 </div>
               </div>
@@ -262,7 +262,7 @@ export default function InteractiveProductDemo() {
               <div className="flex items-center gap-2">
                 <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-full flex items-center gap-1.5">
                   <Smartphone className="w-3 h-3" />
-                  <span>Coexistence Sync Active</span>
+                  <span>Mobile Sync Active</span>
                 </span>
               </div>
             </div>
@@ -316,7 +316,7 @@ export default function InteractiveProductDemo() {
                 <div className="flex justify-end">
                   <div className="p-3 rounded-2xl rounded-tr-xs bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs flex items-center gap-2">
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Transmitting to Meta Cloud API...</span>
+                    <span>Sending via WhatsApp Business...</span>
                   </div>
                 </div>
               )}

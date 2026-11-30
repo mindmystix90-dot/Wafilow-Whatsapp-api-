@@ -288,7 +288,7 @@ export default function DataDeletionPage() {
                 Method B: Via Meta / Facebook App Settings (Automated Callback)
               </div>
               <p className="text-sm text-slate-600 dark:text-slate-400">
-                If you connected Wafilow using Meta Facebook Login or Embedded Signup, you can trigger an automated deletion request via your Facebook account:
+                If you connected Wafilow using Facebook or WhatsApp Business login, you can trigger an automated deletion request via your Facebook account:
               </p>
               <ol className="list-decimal pl-6 text-sm space-y-1 text-slate-600 dark:text-slate-400">
                 <li>Go to your Facebook profile or Meta Business Suite.</li>

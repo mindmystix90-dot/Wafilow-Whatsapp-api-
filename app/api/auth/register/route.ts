@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import bcrypt from "bcryptjs";
 import { evaluateReleaseGate } from "@/lib/release-gate";
+import { startOrganizationTrialTx } from "@/lib/trial";
 
 export const dynamic = "force-dynamic";
 
@@ -63,8 +64,9 @@ export async function POST(req: NextRequest) {
     // Hash password securely with bcrypt
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Atomically setup Organization and User inside a transaction
-    const newUser = await prisma.$transaction(async (tx) => {
+    // Atomically setup Organization, automatic 7-day free trial, and User inside a transaction.
+    // Server strictly controls planTier, monthlyLimit, and trial dates — client fields are ignored.
+    const { user: newUser, trial } = await prisma.$transaction(async (tx) => {
       // Re-verify inside transaction to avoid race conditions
       const duplicateInTx = await tx.user.findUnique({
         where: { email: normalizedEmail },
@@ -85,6 +87,9 @@ export async function POST(req: NextRequest) {
       const newOrg = await tx.organization.create({
         data: {
           name: cleanOrgName,
+          planTier: "starter",
+          monthlyLimit: 5000,
+          status: "active",
           webhookVerifyToken: `wafilow_${Math.random().toString(36).substring(2, 12)}_${Date.now().toString(36)}`,
           accessToken: null,
           phoneNumberId: null,
@@ -96,7 +101,7 @@ export async function POST(req: NextRequest) {
       const targetOrgId = newOrg.id;
 
       // Create user in PostgreSQL
-      return await tx.user.create({
+      const createdUser = await tx.user.create({
         data: {
           name: (typeof name === "string" && name.trim()) || normalizedEmail.split("@")[0],
           email: normalizedEmail,
@@ -113,12 +118,30 @@ export async function POST(req: NextRequest) {
           createdAt: true,
         },
       });
+
+      // Automatically activate the 7-day free trial for every eligible newly created organization
+      const trialActivation = await startOrganizationTrialTx(tx, targetOrgId, {
+        planSlug: "starter",
+        actorId: createdUser.id,
+        actorEmail: createdUser.email,
+      });
+
+      return {
+        user: createdUser,
+        trial: {
+          started: trialActivation.started,
+          startedAt: trialActivation.trialStartedAt.toISOString(),
+          endsAt: trialActivation.trialEndsAt.toISOString(),
+          daysRemaining: trialActivation.daysRemaining,
+        },
+      };
     });
 
     return NextResponse.json({
       success: true,
-      message: "Account created successfully.",
+      message: "Account created successfully. Your 7-day free trial is now active.",
       user: newUser,
+      trial,
     });
   } catch (error: unknown) {
     if (error instanceof Error && error.message === "EMAIL_EXISTS") {

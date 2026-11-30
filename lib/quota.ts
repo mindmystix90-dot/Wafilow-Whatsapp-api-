@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
-import { isMissingColumnError } from "@/lib/db-errors";
+import { isMissingColumnError, isMissingTableOrColumnError } from "@/lib/db-errors";
+import { calculateTrialState } from "@/lib/trial";
 
 export interface QuotaInfo {
   organizationId: string;
@@ -14,7 +15,12 @@ export interface QuotaInfo {
 
 export interface QuotaCheckResult {
   allowed: boolean;
-  reason?: "ORGANIZATION_SUSPENDED" | "QUOTA_EXCEEDED" | "ORGANIZATION_NOT_FOUND" | "DATABASE_ERROR";
+  reason?:
+    | "ORGANIZATION_SUSPENDED"
+    | "TRIAL_EXPIRED"
+    | "QUOTA_EXCEEDED"
+    | "ORGANIZATION_NOT_FOUND"
+    | "DATABASE_ERROR";
   error?: string;
   limit: number;
   used: number;
@@ -229,6 +235,66 @@ export async function checkAndReserveQuota(
     };
   }
 
+  // Server-side trial / subscription expiration enforcement (never deletes customer data)
+  if (db?.tenantBilling?.findUnique) {
+    try {
+      const billing = await db.tenantBilling.findUnique({
+        where: { organizationId },
+        select: {
+          trialStatus: true,
+          trialStartedAt: true,
+          trialEndsAt: true,
+          trialUsed: true,
+          subscriptionStatus: true,
+          paymentStatus: true,
+        },
+      });
+      if (billing) {
+        const trialState = calculateTrialState(billing, new Date());
+        const subExpired =
+          typeof billing.subscriptionStatus === "string" &&
+          billing.subscriptionStatus.toLowerCase() === "expired";
+
+        if (trialState.isExpired || subExpired) {
+          // Lazily persist expired status if active trial crossed trialEndsAt
+          if (
+            billing.trialStatus === "active" &&
+            trialState.status === "expired" &&
+            db?.tenantBilling?.update
+          ) {
+            await db.tenantBilling
+              .update({
+                where: { organizationId },
+                data: {
+                  trialStatus: "expired",
+                  subscriptionStatus: "expired",
+                  trialNoticeExpiredSentAt: new Date(),
+                },
+              })
+              .catch(() => {});
+          }
+
+          return {
+            allowed: false,
+            reason: "TRIAL_EXPIRED",
+            error:
+              "Your 7-day free trial has expired. Your contacts, conversations, and WhatsApp settings are safely preserved — please upgrade your plan to resume outbound messaging.",
+            limit: 0,
+            used: 0,
+            remaining: 0,
+          };
+        }
+      }
+    } catch (trialErr) {
+      if (!isMissingTableOrColumnError(trialErr)) {
+        console.warn(
+          "[Quota Check] Could not verify trial billing state:",
+          trialErr instanceof Error ? trialErr.message : "Unknown error"
+        );
+      }
+    }
+  }
+
   const planTier = org.planTier || "starter";
   const limit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
 
@@ -413,26 +479,62 @@ export async function listAllQuotas(db: DbClient = prisma): Promise<QuotaInfo[]>
   const monthStart = getMonthStart();
   const resetDate = getNextResetDate().toISOString();
 
-  const results: QuotaInfo[] = [];
+  // Performance optimization: eliminate N+1 per-org message.count queries with a single batched groupBy
+  const usageByOrg = new Map<string, number>();
+  let usedBatchedGroupBy = false;
 
-  for (const org of orgs) {
-    const planTier = org.planTier || "starter";
-    const monthlyLimit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
-
-    let usedThisMonth = 0;
+  if (orgs.length > 0 && typeof db?.message?.groupBy === "function") {
     try {
-      usedThisMonth = await db.message.count({
+      const grouped = await db.message.groupBy({
+        by: ["organizationId"],
         where: {
-          organizationId: org.id,
           direction: "outbound",
           timestamp: { gte: monthStart },
         },
+        _count: { _all: true },
       });
-    } catch {
-      usedThisMonth = 0;
-    }
 
-    results.push({
+      if (Array.isArray(grouped)) {
+        for (const row of grouped) {
+          if (row?.organizationId) {
+            usageByOrg.set(row.organizationId, Number(row._count?._all ?? 0));
+          }
+        }
+        usedBatchedGroupBy = true;
+      }
+    } catch {
+      usedBatchedGroupBy = false;
+    }
+  }
+
+  if (!usedBatchedGroupBy && orgs.length > 0 && typeof db?.message?.count === "function") {
+    const counts = await Promise.all(
+      orgs.map(async (org: { id: string }) => {
+        try {
+          const c = await db.message.count({
+            where: {
+              organizationId: org.id,
+              direction: "outbound",
+              timestamp: { gte: monthStart },
+            },
+          });
+          return [org.id, c] as const;
+        } catch {
+          return [org.id, 0] as const;
+        }
+      })
+    );
+    for (const [orgId, count] of counts) {
+      usageByOrg.set(orgId, count);
+    }
+  }
+
+  return orgs.map((org: { id: string; name?: string | null; status: string; planTier?: string | null; monthlyLimit?: number | null }) => {
+    const planTier = org.planTier || "starter";
+    const monthlyLimit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
+    const usedThisMonth = usageByOrg.get(org.id) ?? 0;
+
+    return {
       organizationId: org.id,
       organizationName: org.name || "Default Organization",
       status: org.status,
@@ -441,8 +543,6 @@ export async function listAllQuotas(db: DbClient = prisma): Promise<QuotaInfo[]>
       usedThisMonth,
       remaining: Math.max(0, monthlyLimit - usedThisMonth),
       resetDate,
-    });
-  }
-
-  return results;
+    };
+  });
 }

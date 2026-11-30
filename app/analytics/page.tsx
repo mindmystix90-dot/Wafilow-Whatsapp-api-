@@ -184,7 +184,7 @@ export default function AnalyticsPage() {
           </div>
 
           <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Real-time status updates via Meta Webhook</span>
+            <span className="text-slate-500">Real-time delivery status updates</span>
             <Link href="/inbox" className="text-emerald-600 hover:text-emerald-700 font-medium flex items-center gap-1">
               View in Live Inbox <ArrowUpRight className="w-3.5 h-3.5" />
             </Link>
@@ -202,17 +202,17 @@ export default function AnalyticsPage() {
               </span>
             </div>
             <p className="text-xs text-slate-500 leading-relaxed mb-4">
-              Detailed time-series graphs (hourly volume, agent first-response time, CSAT ratings, and conversation cost optimization) will activate once multi-day message logs accumulate following Meta App Review approval.
+              Detailed time-series graphs (hourly volume, agent first-response time, CSAT ratings, and conversation analytics) will activate as your workspace accumulates message history.
             </p>
 
             <div className="space-y-2 text-xs text-slate-600 dark:text-slate-400">
               <div className="flex items-center gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50">
                 <Clock className="w-4 h-4 text-slate-400" />
-                <span>Agent Response SLA tracking (Queued for Post-Review)</span>
+                <span>Agent Response SLA tracking</span>
               </div>
               <div className="flex items-center gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50">
                 <TrendingUp className="w-4 h-4 text-slate-400" />
-                <span>Meta WABA Tier Volume tracking (Up to 10k/day)</span>
+                <span>WhatsApp Business Tier Volume tracking (Up to 10k/day)</span>
               </div>
             </div>
           </div>

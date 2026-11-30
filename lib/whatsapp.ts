@@ -489,7 +489,7 @@ export interface SendWhatsAppResult {
   messageId?: string;
   error?: string;
   errorCode?: number;
-  errorType?: "phone_registration_required" | "registration" | "window_closed" | "token_expired" | "undeliverable" | "permission" | "general" | "sandbox_recipient" | "quota_exceeded" | "suspended";
+  errorType?: "phone_registration_required" | "registration" | "window_closed" | "token_expired" | "undeliverable" | "permission" | "general" | "sandbox_recipient" | "quota_exceeded" | "suspended" | "trial_expired";
   fbtraceId?: string;
   errorDetails?: string;
   rawMetaError?: unknown;
@@ -726,7 +726,12 @@ export async function sendWhatsAppMessage({
       return {
         success: false,
         error: quotaResult.error || "Message dispatch blocked by quota or organization policy.",
-        errorType: quotaResult.reason === "QUOTA_EXCEEDED" ? "quota_exceeded" : "suspended",
+        errorType:
+          quotaResult.reason === "QUOTA_EXCEEDED"
+            ? "quota_exceeded"
+            : quotaResult.reason === "TRIAL_EXPIRED"
+            ? "trial_expired"
+            : "suspended",
         environment,
       };
     }

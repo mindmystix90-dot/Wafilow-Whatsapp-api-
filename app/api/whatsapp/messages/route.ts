@@ -302,6 +302,8 @@ export async function POST(req: NextRequest) {
       const errorStatusCode =
         sendResult.errorType === "quota_exceeded"
           ? 429
+          : sendResult.errorType === "trial_expired"
+          ? 402
           : sendResult.errorType === "suspended"
           ? 403
           : 400;

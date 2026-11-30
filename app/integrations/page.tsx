@@ -50,16 +50,16 @@ interface BaseIntegration {
 const integrationList: BaseIntegration[] = [
   {
     id: "whatsapp",
-    name: "WhatsApp Cloud API",
-    category: "Messaging Infrastructure",
-    description: "Official Meta Cloud API connection for sending and receiving messages at global scale.",
+    name: "WhatsApp Business",
+    category: "Messaging Channel",
+    description: "Connect your WhatsApp Business Account to send and receive customer messages at scale.",
     icon: MessageSquare,
   },
   {
     id: "meta",
-    name: "Meta Business",
+    name: "WhatsApp Business Account",
     category: "Account & Assets",
-    description: "Link Meta Business Manager, claim phone numbers, and manage WABA assets.",
+    description: "Manage your linked WhatsApp Business Account, phone numbers, and connection status.",
     icon: Globe,
   },
   {
@@ -129,8 +129,12 @@ export default function IntegrationsPage() {
   const [displayPhone, setDisplayPhone] = useState<string | null>(null);
   const [verifiedName, setVerifiedName] = useState<string | null>(null);
   const [appId, setAppId] = useState("3356483501181888");
-  const [configId, setConfigId] = useState("2934849833375100");
+  const [configId, setConfigId] = useState<string | null>(null);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [apiVersion, setApiVersion] = useState("v24.0");
+
+  const isEmbeddedSignupConfigured = Boolean(configId && configId.trim().length > 0);
+  const showMissingConfigError = configLoaded && !isEmbeddedSignupConfigured;
 
   // UI States
   const [copiedWebhook, setCopiedWebhook] = useState(false);
@@ -188,7 +192,7 @@ export default function IntegrationsPage() {
             setVerifyToken(data.verifyToken || "wafilow_webhook_token_secure_9921");
             setHasServerToken(Boolean(data.hasAccessToken));
             if (data.appId) setAppId(data.appId);
-            if (data.configId) setConfigId(data.configId);
+            setConfigId(data.configId ? String(data.configId).trim() : null);
             if (data.apiVersion) setApiVersion(data.apiVersion);
             if (data.businessName) setBusinessName(data.businessName);
             if (data.displayPhoneNumber) setDisplayPhone(data.displayPhoneNumber);
@@ -200,6 +204,8 @@ export default function IntegrationsPage() {
         }
       } catch (err) {
         console.warn("Could not load WhatsApp config in Integrations:", err);
+      } finally {
+        if (isMounted) setConfigLoaded(true);
       }
     }
     loadConfig();
@@ -219,7 +225,7 @@ export default function IntegrationsPage() {
           setWabaId(data.wabaId || "");
           setHasServerToken(Boolean(data.hasAccessToken));
           if (data.appId) setAppId(data.appId);
-          if (data.configId) setConfigId(data.configId);
+          setConfigId(data.configId ? String(data.configId).trim() : null);
           if (data.apiVersion) setApiVersion(data.apiVersion);
           if (data.businessName) setBusinessName(data.businessName);
           if (data.displayPhoneNumber) setDisplayPhone(data.displayPhoneNumber);
@@ -228,10 +234,19 @@ export default function IntegrationsPage() {
       }
     } catch {
       // Soft fail
+    } finally {
+      setConfigLoaded(true);
     }
   };
 
   const handleLaunchEmbeddedSignup = async () => {
+    if (!isEmbeddedSignupConfigured || !configId) {
+      setSignupError(
+        "WhatsApp connection setup is currently unavailable. Please contact your workspace administrator or try again later."
+      );
+      return;
+    }
+
     setIsLaunchingSignup(true);
     setSignupError(null);
     setSignupSuccess(null);
@@ -244,7 +259,7 @@ export default function IntegrationsPage() {
       });
 
       if (!signupResult?.code) {
-        throw new Error("No authorization code received from Meta Embedded Signup.");
+        throw new Error("Connection Failed. WhatsApp authorization was not completed.");
       }
 
       const res = await fetch("/api/whatsapp/embedded-signup", {
@@ -277,7 +292,7 @@ export default function IntegrationsPage() {
         await refreshConfig();
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Embedded Signup failed.";
+      const msg = err instanceof Error ? err.message : "Connection Failed.";
       setSignupError(msg);
     } finally {
       setIsLaunchingSignup(false);
@@ -293,16 +308,16 @@ export default function IntegrationsPage() {
       const res = await fetch("/api/whatsapp/test-connection", { method: "POST" });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        setConnectionTestError(data.error || "Meta Cloud API connection test failed.");
+        setConnectionTestError(data.error || "Connection Failed. Please verify your WhatsApp connection.");
       } else {
         setConnectionTestResult({
-          message: data.message || "Connected successfully to Meta WhatsApp Cloud API.",
+          message: "WhatsApp Connected. Your phone number is active and ready to message customers.",
           details: data.details,
         });
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Network request failed";
-      setConnectionTestError(`Connection test failed: ${msg}`);
+      setConnectionTestError(`Connection Failed: ${msg}`);
     } finally {
       setIsTestingConnection(false);
     }
@@ -438,37 +453,37 @@ export default function IntegrationsPage() {
               </button>
             </div>
 
-            {/* DEDICATED VIEW: WHATSAPP CLOUD API */}
+            {/* DEDICATED VIEW: WHATSAPP BUSINESS */}
             {activeIntegration.id === "whatsapp" && (
               <div className="space-y-5">
-                {/* Embedded Signup Card */}
+                {/* WhatsApp Onboarding Card */}
                 <div className="p-6 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800/80 shadow-sm">
                   <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">
                         <span className="text-[10px] font-bold uppercase tracking-wider text-[#5938F5] bg-[#5938F5]/10 px-2 py-0.5 rounded-md">
-                          Meta Verified Setup
+                          WhatsApp Business Setup
                         </span>
                         {isConfigured && (
                           <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md">
-                            Active
+                            WhatsApp Connected
                           </span>
                         )}
                       </div>
                       <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                        Connect WhatsApp via Meta Embedded Signup
+                        {isConfigured ? "WhatsApp Business Account" : "Connect WhatsApp"}
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg leading-relaxed">
-                        Authorize your Meta Business Account and link WhatsApp phone numbers with automatic token generation.
+                        Connect your WhatsApp Business Account and link your phone number securely to start messaging customers.
                       </p>
 
                       {isConfigured && (
                         <div className="pt-2 font-mono text-xs text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
                           {businessName && <div>Business: <span className="text-slate-900 dark:text-white font-semibold">{businessName}</span></div>}
-                          {wabaId && <div>WABA ID: <span className="text-slate-900 dark:text-white font-semibold">{wabaId}</span></div>}
+                          {wabaId && <div>Account ID: <span className="text-slate-900 dark:text-white font-semibold">{wabaId}</span></div>}
                           {(displayPhone || phoneNumberId) && (
                             <div>
-                              Phone: <span className="text-slate-900 dark:text-white font-semibold">
+                              Phone Number: <span className="text-slate-900 dark:text-white font-semibold">
                                 {displayPhone || phoneNumberId}
                                 {verifiedName ? ` (${verifiedName})` : ""}
                               </span>
@@ -482,13 +497,18 @@ export default function IntegrationsPage() {
                       <button
                         type="button"
                         onClick={handleLaunchEmbeddedSignup}
-                        disabled={isLaunchingSignup}
-                        className="px-5 py-2.5 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] disabled:opacity-50 text-white font-semibold text-xs sm:text-sm shadow-sm transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                        disabled={isLaunchingSignup || !isEmbeddedSignupConfigured}
+                        title={
+                          !isEmbeddedSignupConfigured
+                            ? "WhatsApp onboarding is temporarily unavailable"
+                            : undefined
+                        }
+                        className="px-5 py-2.5 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs sm:text-sm shadow-sm transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer"
                       >
                         {isLaunchingSignup ? (
                           <>
                             <Loader2 className="w-4 h-4 animate-spin" />
-                            Connecting with Meta...
+                            Connecting WhatsApp...
                           </>
                         ) : (
                           <>
@@ -509,10 +529,19 @@ export default function IntegrationsPage() {
                         ) : (
                           <RefreshCw className="w-3.5 h-3.5" />
                         )}
-                        Test Connection
+                        Check Connection Status
                       </button>
                     </div>
                   </div>
+
+                  {showMissingConfigError && (
+                    <div className="mt-4 p-3.5 rounded-xl text-xs bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200 border border-amber-200 dark:border-amber-800 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        <strong>WhatsApp Setup Temporarily Unavailable:</strong> Workspace onboarding is not configured yet. Please contact your administrator to complete setup.
+                      </span>
+                    </div>
+                  )}
 
                   {signupError && (
                     <div className="mt-4 p-3.5 rounded-xl text-xs bg-red-50 text-red-900 dark:bg-red-950/40 dark:text-red-300 border border-red-200 dark:border-red-900/60 flex items-start gap-2">
@@ -525,15 +554,11 @@ export default function IntegrationsPage() {
                     <div className="mt-4 p-3.5 rounded-xl text-xs bg-emerald-50 text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/60 flex items-start gap-2">
                       <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
                       <div>
-                        <strong>
-                          {signupSuccess.isCoexistence
-                            ? "WhatsApp Connected with Business App Coexistence!"
-                            : "WhatsApp Connected Successfully!"}
-                        </strong>
+                        <strong>WhatsApp Connected</strong>
                         <p className="mt-0.5">
                           {signupSuccess.isCoexistence
-                            ? "Your WhatsApp Business App and Cloud API are now linked and will stay synchronized."
-                            : "Your phone number and business account have been saved to your workspace."}
+                            ? "Your WhatsApp Business Account and mobile app are now linked and synced with Wafilow."
+                            : "Your WhatsApp Business Account and phone number have been saved to your workspace."}
                         </p>
                       </div>
                     </div>
@@ -717,17 +742,17 @@ export default function IntegrationsPage() {
               </div>
             )}
 
-            {/* DEDICATED VIEW: META BUSINESS */}
+            {/* DEDICATED VIEW: WHATSAPP BUSINESS ACCOUNT */}
             {activeIntegration.id === "meta" && (
               <div className="space-y-5">
                 <div className="p-6 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800/80 shadow-sm space-y-4">
                   <div className="flex items-center justify-between">
                     <div>
                       <h3 className="font-bold text-base text-slate-900 dark:text-white">
-                        Meta Business Manager Link
+                        WhatsApp Business Account
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Manage linked Facebook Business Portfolios, App permissions, and WABA ownership.
+                        View your connected WhatsApp Business Account, linked phone number, and connection status.
                       </p>
                     </div>
                     <span
@@ -737,23 +762,33 @@ export default function IntegrationsPage() {
                           : "bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20"
                       }`}
                     >
-                      {isConfigured && wabaId ? "Linked" : "Setup Required"}
+                      {isConfigured && wabaId ? "WhatsApp Connected" : "Setup Required"}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                     <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60">
                       <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">
-                        Meta App ID
+                        Connection Status
                       </span>
-                      <span className="text-slate-900 dark:text-white font-semibold">{appId}</span>
+                      <span
+                        className={`font-semibold ${
+                          isConfigured && wabaId
+                            ? "text-emerald-700 dark:text-emerald-400"
+                            : "text-amber-700 dark:text-amber-400"
+                        }`}
+                      >
+                        {isConfigured && wabaId ? "WhatsApp Connected" : "Not Connected"}
+                      </span>
                     </div>
 
                     <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60">
                       <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">
-                        Configuration ID
+                        Phone Number
                       </span>
-                      <span className="text-slate-900 dark:text-white font-semibold">{configId}</span>
+                      <span className="text-slate-900 dark:text-white font-semibold font-mono">
+                        {displayPhone || phoneNumberId || "Not connected"}
+                      </span>
                     </div>
 
                     <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60">
@@ -761,29 +796,43 @@ export default function IntegrationsPage() {
                         Business Name
                       </span>
                       <span className="text-slate-900 dark:text-white font-semibold">
-                        {businessName || "Not connected"}
+                        {businessName || verifiedName || "Not connected"}
                       </span>
                     </div>
 
                     <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60">
                       <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">
-                        WABA Account ID
+                        WhatsApp Business Account
                       </span>
-                      <span className="text-slate-900 dark:text-white font-semibold">
+                      <span className="text-slate-900 dark:text-white font-semibold font-mono">
                         {wabaId || "Not assigned"}
                       </span>
                     </div>
                   </div>
 
+                  {showMissingConfigError && (
+                    <div className="p-3.5 rounded-xl text-xs bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200 border border-amber-200 dark:border-amber-800 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        <strong>WhatsApp Setup Temporarily Unavailable:</strong> Workspace onboarding is not configured yet. Please contact your administrator to complete setup.
+                      </span>
+                    </div>
+                  )}
+
                   <div className="pt-2 flex items-center justify-between">
                     <button
                       type="button"
                       onClick={handleLaunchEmbeddedSignup}
-                      disabled={isLaunchingSignup}
-                      className="px-5 py-2.5 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] text-white text-xs font-semibold shadow-sm transition-all flex items-center gap-2 cursor-pointer"
+                      disabled={isLaunchingSignup || !isEmbeddedSignupConfigured}
+                      title={
+                        !isEmbeddedSignupConfigured
+                          ? "WhatsApp onboarding is temporarily unavailable"
+                          : undefined
+                      }
+                      className="px-5 py-2.5 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-sm transition-all flex items-center gap-2 cursor-pointer"
                     >
                       {isLaunchingSignup ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}
-                      Launch Meta Authorization
+                      {isConfigured ? "Reconnect WhatsApp" : "Connect WhatsApp"}
                     </button>
 
                     <a
@@ -792,7 +841,7 @@ export default function IntegrationsPage() {
                       rel="noopener noreferrer"
                       className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-[#5938F5] flex items-center gap-1"
                     >
-                      Meta Business Suite <ExternalLink className="w-3 h-3" />
+                      Business Portal <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
                 </div>
@@ -1030,7 +1079,7 @@ export default function IntegrationsPage() {
                     <div className="pt-4 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between">
                       <span className="text-[11px] text-slate-400 flex items-center gap-1">
                         <Sparkles className="w-3 h-3 text-[#5938F5]" />
-                        <span>Cloud API Sync</span>
+                        <span>Wafilow Sync</span>
                       </span>
 
                       <button

@@ -3,7 +3,72 @@ import { prisma } from "@/lib/prisma";
 import { recordAuditLog } from "@/lib/audit-log";
 import { PLAN_LIMITS, getMonthStart, getNextResetDate } from "@/lib/quota";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
+import {
+  DEFAULT_PLATFORM_CURRENCY,
+  aggregateMrrByCurrency,
+  applyDiscountMinorUnits,
+  getPlatformDefaultCurrency,
+  normalizeCurrency,
+} from "@/lib/currency";
+import { calculateTrialState, MS_PER_DAY, startOrganizationTrialTx, TrialState } from "@/lib/trial";
+import { listSubscriptionHistory, PLAN_PRICING_INR_PAISE } from "@/lib/plans";
 import bcrypt from "bcryptjs";
+
+export interface SuperAdminDashboardMetrics {
+  success: boolean;
+  cached: boolean;
+  timestamp: string;
+  currency: string;
+  organizations: {
+    total: number;
+    active: number;
+    suspended: number;
+  };
+  users: {
+    total: number;
+    customers: number;
+    admins: number;
+    superAdmins: number;
+    active: number;
+    suspended: number;
+  };
+  messaging: {
+    totalAllTime: number;
+    sentThisMonth: number;
+    delivered: number;
+    read: number;
+    failed: number;
+  };
+  whatsapp: {
+    total: number;
+    connected: number;
+    disconnected: number;
+    error: number;
+  };
+  trials: {
+    active: number;
+    expiringSoon: number;
+    expired: number;
+    converted: number;
+  };
+  subscriptions: {
+    plans: Record<string, number>;
+    currency: string;
+    estimatedMRRPaise: number;
+    estimatedMRR: number;
+    mrrByCurrency: Record<string, number>;
+    foreignCurrencyMrr: Record<string, number>;
+    hasLegacyForeignCurrency: boolean;
+  };
+}
+
+// Strictly aggregate-only short TTL cache for Super Admin platform metrics (never tenant-scoped data)
+const ADMIN_METRICS_CACHE_TTL_MS = 15_000;
+let cachedAdminMetrics: { expiresAt: number; payload: SuperAdminDashboardMetrics } | null = null;
+
+export function invalidateAdminMetricsCache() {
+  cachedAdminMetrics = null;
+}
 
 export interface AdminOrganizationSummary {
   id: string;
@@ -21,6 +86,9 @@ export interface AdminOrganizationSummary {
     production: string;
     sandbox: string;
   };
+  trial: TrialState;
+  subscriptionStatus: string;
+  currency: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -50,7 +118,7 @@ interface UserRow {
   organizationId: string | null;
   createdAt: Date;
   updatedAt: Date;
-  organization?: { id: string; name: string | null; status: string } | null;
+  organization?: { id: string; name: string | null; status: string; planTier?: string | null } | null;
 }
 
 interface ConnStatusRow {
@@ -60,6 +128,26 @@ interface ConnStatusRow {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DbClient = any;
+
+async function fetchTenantBillingMap(db: DbClient): Promise<Map<string, Record<string, unknown>>> {
+  const map = new Map<string, Record<string, unknown>>();
+  if (!db?.tenantBilling?.findMany) return map;
+  try {
+    const rows = await db.tenantBilling.findMany();
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (row?.organizationId) {
+          map.set(row.organizationId, row);
+        }
+      }
+    }
+  } catch (err) {
+    if (!isMissingTableOrColumnError(err)) {
+      console.warn("[AdminStore] Could not fetch TenantBilling map:", err);
+    }
+  }
+  return map;
+}
 
 export async function listOrganizations(
   filters?: {
@@ -131,12 +219,25 @@ export async function listOrganizations(
       }
     }
 
+    const [billingMap, defaultCurrency] = await Promise.all([
+      fetchTenantBillingMap(db),
+      getPlatformDefaultCurrency(db),
+    ]);
+    const now = new Date();
+
     const list: AdminOrganizationSummary[] = orgs.map((org: OrgRow) => {
       const planTier = org.planTier || "starter";
       const monthlyLimit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
 
       const prodConn = org.whatsappConnections?.find((c) => c.environment === "production");
       const sandConn = org.whatsappConnections?.find((c) => c.environment === "sandbox");
+      const billing = billingMap.get(org.id);
+      const trial = calculateTrialState(billing || null, now);
+      const subscriptionStatus = String(
+        billing?.subscriptionStatus ||
+          (trial.isExpired ? "expired" : trial.isTrialing ? "trialing" : org.status || "active")
+      );
+      const currency = normalizeCurrency(billing?.currency as string | undefined, defaultCurrency);
 
       return {
         id: org.id,
@@ -154,6 +255,9 @@ export async function listOrganizations(
           production: prodConn?.status || (org.phoneNumberId ? "connected" : "disconnected"),
           sandbox: sandConn?.status || "disconnected",
         },
+        trial,
+        subscriptionStatus,
+        currency,
         createdAt: org.createdAt ? new Date(org.createdAt).toISOString() : new Date().toISOString(),
         updatedAt: org.updatedAt ? new Date(org.updatedAt).toISOString() : new Date().toISOString(),
       };
@@ -253,10 +357,45 @@ export async function getOrganizationDetails(id: string, db: DbClient = prisma) 
 
     if (!org) return null;
 
+    const [billing, subscriptionHistory, recentAuditLogs, monthOutboundMessages] = await Promise.all([
+      db?.tenantBilling?.findUnique
+        ? db.tenantBilling.findUnique({ where: { organizationId: id } }).catch(() => null)
+        : Promise.resolve(null),
+      listSubscriptionHistory(id, { limit: 15 }, db),
+      db?.auditLog?.findMany
+        ? db.auditLog
+            .findMany({
+              where: {
+                OR: [{ targetId: id }, { targetId: `sub_${id}` }],
+              },
+              orderBy: { createdAt: "desc" },
+              take: 15,
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+      db?.message?.count
+        ? db.message
+            .count({
+              where: {
+                organizationId: id,
+                direction: "outbound",
+                timestamp: { gte: getMonthStart() },
+              },
+            })
+            .catch(() => 0)
+        : Promise.resolve(0),
+    ]);
+
     const planTier = org.planTier || "starter";
+    const monthlyLimit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
     return {
       ...org,
-      monthlyLimit: org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000),
+      monthlyLimit,
+      monthOutboundMessages,
+      trial: calculateTrialState(billing || null, new Date()),
+      billing,
+      subscriptionHistory,
+      auditLogs: recentAuditLogs,
     };
   } catch (error) {
     console.error("[AdminStore] Failed to get organization details:", error instanceof Error ? error.message : "Unknown error");
@@ -268,6 +407,7 @@ export async function createOrganization(
   data: {
     name: string;
     planTier?: string;
+    startTrial?: boolean;
   },
   admin: { adminId: string; adminEmail: string },
   db: DbClient = prisma
@@ -286,15 +426,27 @@ export async function createOrganization(
       },
     });
 
-    await recordAuditLog({
-      actorId: admin.adminId,
-      actorEmail: admin.adminEmail,
-      action: "ORGANIZATION_CREATE",
-      targetType: "ORGANIZATION",
-      targetId: org.id,
-      details: { name: org.name, planTier, monthlyLimit },
-    }, db);
+    if (data.startTrial !== false) {
+      await startOrganizationTrialTx(db, org.id, {
+        planSlug: planTier,
+        actorId: admin.adminId,
+        actorEmail: admin.adminEmail,
+      }).catch(() => {});
+    }
 
+    await recordAuditLog(
+      {
+        actorId: admin.adminId,
+        actorEmail: admin.adminEmail,
+        action: "ORGANIZATION_CREATE",
+        targetType: "ORGANIZATION",
+        targetId: org.id,
+        details: { name: org.name, planTier, monthlyLimit, trialStarted: data.startTrial !== false },
+      },
+      db
+    );
+
+    invalidateAdminMetricsCache();
     return org;
   } catch (error) {
     console.error("[AdminStore] Failed to create organization:", error instanceof Error ? error.message : "Unknown error");
@@ -406,6 +558,7 @@ export async function updateOrganization(
       db
     );
 
+    invalidateAdminMetricsCache();
     return updated;
   } catch (error) {
     console.error(
@@ -443,6 +596,7 @@ export async function listAllUsers(
               id: true,
               name: true,
               status: true,
+              planTier: true,
             },
           },
         },
@@ -482,7 +636,9 @@ export async function listAllUsers(
             ...bu,
             status: "active",
             sessionVersion: 1,
-            organization: bu.organization ? { ...bu.organization, status: "active" } : null,
+            organization: bu.organization
+              ? { ...bu.organization, status: "active", planTier: "starter" }
+              : null,
           })
         );
       } else {
@@ -490,7 +646,19 @@ export async function listAllUsers(
       }
     }
 
-    return users.filter((u: UserRow) => {
+    const billingMap = await fetchTenantBillingMap(db);
+    const now = new Date();
+
+    const enriched = users.map((u: UserRow) => {
+      const billing = u.organizationId ? billingMap.get(u.organizationId) : undefined;
+      const trial = calculateTrialState(billing || null, now);
+      return {
+        ...u,
+        trial,
+      };
+    });
+
+    return enriched.filter((u) => {
       if (filters?.search) {
         const q = filters.search.toLowerCase();
         const matchName = u.name?.toLowerCase().includes(q);
@@ -550,6 +718,7 @@ export async function updateUserStatus(
       },
     }, db);
 
+    invalidateAdminMetricsCache();
     return {
       id: userId,
       status: updated.status,
@@ -751,6 +920,7 @@ export async function updateUserAdmin(
     db
   );
 
+  invalidateAdminMetricsCache();
   return {
     user: updated,
     sessionsRevoked: shouldBumpSession,
@@ -1060,57 +1230,149 @@ export async function getSystemHealthOverview(db: DbClient = prisma) {
   }
 }
 
+// Plan pricing in INR rupees (major units) for legacy compatibility; prefer PLAN_PRICING_INR_PAISE for exact paise math.
 export const PLAN_PRICING: Record<string, number> = {
   free: 0,
-  starter: 29,
-  growth: 79,
-  pro: 199,
-  enterprise: 499,
+  starter: 499,
+  growth: 999,
+  pro: 2499,
+  enterprise: 5999,
 };
 
-export async function getSuperAdminDashboardMetrics(db: DbClient = prisma) {
+export async function getSuperAdminDashboardMetrics(
+  db: DbClient = prisma,
+  options?: { bypassCache?: boolean; enableCacheForCustomDb?: boolean }
+): Promise<SuperAdminDashboardMetrics> {
+  const cacheEligible = db === prisma || options?.enableCacheForCustomDb === true;
+
+  // Serve the 15s aggregate-only cache when eligible (never cross-tenant)
+  if (
+    cacheEligible &&
+    !options?.bypassCache &&
+    cachedAdminMetrics &&
+    cachedAdminMetrics.expiresAt > Date.now()
+  ) {
+    return {
+      ...cachedAdminMetrics.payload,
+      cached: true,
+    };
+  }
+
   try {
     const monthStart = getMonthStart();
+    const now = new Date();
 
-    // 1. Gather Organizations (with baseline fallback safety)
-    const orgs = await listOrganizations(undefined, db).catch(() => []);
-    const activeOrgs = orgs.filter((o) => o.status === "active").length;
-    const suspendedOrgs = orgs.filter((o) => o.status === "suspended").length;
+    // Execute all aggregate reads in parallel instead of 10+ sequential queries
+    const [orgs, users, messageStatusGroups, monthMessages, billingMap, connections, defaultCurrency] =
+      await Promise.all([
+        db.organization
+          .findMany({
+            select: {
+              id: true,
+              status: true,
+              planTier: true,
+            },
+          })
+          .catch(async (err: unknown) => {
+            if (isMissingTableOrColumnError(err)) {
+              const base = await db.organization.findMany({ select: { id: true } });
+              return base.map((o: { id: string }) => ({
+                id: o.id,
+                status: "active",
+                planTier: "starter",
+              }));
+            }
+            return [];
+          }),
+        db.user
+          .findMany({
+            select: {
+              id: true,
+              role: true,
+              status: true,
+            },
+          })
+          .catch(async (err: unknown) => {
+            if (isMissingTableOrColumnError(err)) {
+              const base = await db.user.findMany({ select: { id: true, role: true } });
+              return base.map((u: { id: string; role: string }) => ({
+                ...u,
+                status: "active",
+              }));
+            }
+            return [];
+          }),
+        (async () => {
+          if (typeof db?.message?.groupBy === "function") {
+            try {
+              return await db.message.groupBy({
+                by: ["status"],
+                _count: { _all: true },
+              });
+            } catch {
+              // fallback below
+            }
+          }
+          // Fallback for minimal mock DBs without message.groupBy
+          try {
+            const [total, delivered, read, failed] = await Promise.all([
+              db.message.count(),
+              db.message.count({ where: { status: "delivered" } }),
+              db.message.count({ where: { status: "read" } }),
+              db.message.count({ where: { status: "failed" } }),
+            ]);
+            const other = Math.max(0, total - delivered - read - failed);
+            return [
+              { status: "delivered", _count: { _all: delivered } },
+              { status: "read", _count: { _all: read } },
+              { status: "failed", _count: { _all: failed } },
+              ...(other > 0 ? [{ status: "sent", _count: { _all: other } }] : []),
+            ];
+          } catch {
+            return [];
+          }
+        })(),
+        db.message
+          .count({
+            where: { timestamp: { gte: monthStart } },
+          })
+          .catch(() => 0),
+        fetchTenantBillingMap(db),
+        db?.whatsAppConnection?.findMany
+          ? db.whatsAppConnection
+              .findMany({
+                select: {
+                  environment: true,
+                  status: true,
+                },
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        getPlatformDefaultCurrency(db),
+      ]);
 
-    // 2. Gather Users
-    const users = await listAllUsers(undefined, db).catch(() => []);
-    const customerUsers = users.filter((u) => u.role === "customer" || u.role === "user").length;
-    const adminUsers = users.filter((u) => u.role === "admin").length;
-    const superAdminUsers = users.filter((u) => u.role === "super_admin").length;
-    const activeUsers = users.filter((u) => (u.status || "active") === "active").length;
-    const suspendedUsers = users.filter((u) => u.status === "suspended").length;
+    const activeOrgs = orgs.filter((o: { status?: string }) => (o.status || "active") === "active").length;
+    const suspendedOrgs = orgs.filter((o: { status?: string }) => o.status === "suspended").length;
 
-    // 3. Message Metrics
+    const customerUsers = users.filter((u: { role: string }) => u.role === "customer" || u.role === "user").length;
+    const adminUsers = users.filter((u: { role: string }) => u.role === "admin").length;
+    const superAdminUsers = users.filter((u: { role: string }) => u.role === "super_admin").length;
+    const activeUsers = users.filter((u: { status?: string }) => (u.status || "active") === "active").length;
+    const suspendedUsers = users.filter((u: { status?: string }) => u.status === "suspended").length;
+
     let totalMessages = 0;
-    let monthMessages = 0;
     let deliveredMessages = 0;
-    let failedMessages = 0;
     let readMessages = 0;
+    let failedMessages = 0;
 
-    try {
-      totalMessages = await db.message.count();
-      monthMessages = await db.message.count({
-        where: { timestamp: { gte: monthStart } },
-      });
-      deliveredMessages = await db.message.count({
-        where: { status: "delivered" },
-      });
-      readMessages = await db.message.count({
-        where: { status: "read" },
-      });
-      failedMessages = await db.message.count({
-        where: { status: "failed" },
-      });
-    } catch (msgErr) {
-      console.warn("[AdminStore] Could not aggregate message counts:", msgErr instanceof Error ? msgErr.message : msgErr);
+    for (const row of messageStatusGroups as Array<{ status?: string; _count?: { _all?: number } }>) {
+      const cnt = Number(row?._count?._all ?? 0);
+      totalMessages += cnt;
+      if (row.status === "delivered") deliveredMessages += cnt;
+      if (row.status === "read") readMessages += cnt;
+      if (row.status === "failed") failedMessages += cnt;
     }
 
-    // 4. Plan Distribution & Estimated MRR
     const planBreakdown: Record<string, number> = {
       free: 0,
       starter: 0,
@@ -1119,19 +1381,70 @@ export async function getSuperAdminDashboardMetrics(db: DbClient = prisma) {
       enterprise: 0,
     };
 
-    let estimatedMRR = 0;
-    for (const org of orgs) {
+    let activeTrials = 0;
+    let expiringSoonTrials = 0;
+    let expiredTrials = 0;
+    let convertedTrials = 0;
+
+    const mrrItems: Array<{
+      amountMinor: number;
+      billingCycle: string;
+      currency: string;
+      status: string;
+      paymentStatus: string;
+      trialStatus: string;
+    }> = [];
+
+    for (const org of orgs as Array<{ id: string; status?: string; planTier?: string }>) {
       const tier = (org.planTier || "starter").toLowerCase();
       planBreakdown[tier] = (planBreakdown[tier] || 0) + 1;
-      estimatedMRR += PLAN_PRICING[tier] ?? 29;
+
+      const billing = billingMap.get(org.id);
+      const trialState = calculateTrialState(billing || null, now);
+
+      if (trialState.status === "active") {
+        activeTrials += 1;
+        if (trialState.daysRemaining <= 3) expiringSoonTrials += 1;
+      } else if (trialState.status === "expired" || trialState.status === "ended") {
+        expiredTrials += 1;
+      } else if (trialState.status === "converted") {
+        convertedTrials += 1;
+      }
+
+      if (billing) {
+        mrrItems.push({
+          amountMinor: Number(billing.amountCents ?? 0),
+          billingCycle: String(billing.billingCycle || "monthly"),
+          currency: normalizeCurrency(billing.currency as string | undefined, defaultCurrency),
+          status: org.status || "active",
+          paymentStatus: String(billing.paymentStatus || "pending"),
+          trialStatus: trialState.status,
+        });
+      } else {
+        // Legacy pre-billing workspaces without a TenantBilling row use default INR catalog estimate
+        mrrItems.push({
+          amountMinor: PLAN_PRICING_INR_PAISE[tier] ?? 49900,
+          billingCycle: "monthly",
+          currency: defaultCurrency,
+          status: org.status || "active",
+          paymentStatus: "paid",
+          trialStatus: "none",
+        });
+      }
     }
 
-    // 5. WhatsApp Connections Telemetry
-    const health = await getSystemHealthOverview(db);
+    const mrrSummary = aggregateMrrByCurrency(mrrItems, defaultCurrency);
 
-    return {
+    const connList = connections as ConnStatusRow[];
+    const connectedCount = connList.filter((c) => c.status === "connected").length;
+    const disconnectedCount = connList.filter((c) => c.status === "disconnected").length;
+    const errorCount = connList.filter((c) => c.status === "error").length;
+
+    const payload: SuperAdminDashboardMetrics = {
       success: true,
-      timestamp: new Date().toISOString(),
+      cached: false,
+      timestamp: now.toISOString(),
+      currency: defaultCurrency,
       organizations: {
         total: orgs.length,
         active: activeOrgs,
@@ -1153,16 +1466,36 @@ export async function getSuperAdminDashboardMetrics(db: DbClient = prisma) {
         failed: failedMessages,
       },
       whatsapp: {
-        total: health.whatsappConnections.total,
-        connected: health.whatsappConnections.connected,
-        disconnected: health.whatsappConnections.disconnected,
-        error: health.whatsappConnections.error,
+        total: connList.length,
+        connected: connectedCount,
+        disconnected: disconnectedCount,
+        error: errorCount,
+      },
+      trials: {
+        active: activeTrials,
+        expiringSoon: expiringSoonTrials,
+        expired: expiredTrials,
+        converted: convertedTrials,
       },
       subscriptions: {
         plans: planBreakdown,
-        estimatedMRR,
+        currency: mrrSummary.primaryCurrency,
+        estimatedMRRPaise: mrrSummary.primaryMrrMinor,
+        estimatedMRR: Math.round(mrrSummary.primaryMrrMinor / 100),
+        mrrByCurrency: mrrSummary.totalsByCurrency,
+        foreignCurrencyMrr: mrrSummary.foreignTotals,
+        hasLegacyForeignCurrency: mrrSummary.hasLegacyForeignCurrency,
       },
     };
+
+    if (cacheEligible) {
+      cachedAdminMetrics = {
+        expiresAt: Date.now() + ADMIN_METRICS_CACHE_TTL_MS,
+        payload,
+      };
+    }
+
+    return payload;
   } catch (error) {
     console.error("[AdminStore] Failed to calculate super admin dashboard metrics:", error);
     throw new Error("Unable to calculate platform dashboard metrics.");
@@ -1258,56 +1591,68 @@ export async function listAdminWhatsAppConnections(db: DbClient = prisma): Promi
         }));
     }
 
-    // Aggregate message stats per organization
-    const results: AdminWhatsAppConnectionItem[] = [];
+    // Performance optimization: eliminate N+1 per-connection message.groupBy with ONE batched groupBy
+    const statsByOrg = new Map<
+      string,
+      { total: number; sent: number; delivered: number; read: number; failed: number }
+    >();
 
-    for (const conn of rawConnections) {
-      let stats = { total: 0, sent: 0, delivered: 0, read: 0, failed: 0 };
+    const uniqueOrgIds = Array.from(new Set(rawConnections.map((c) => c.organizationId)));
+    if (uniqueOrgIds.length > 0 && typeof db?.message?.groupBy === "function") {
       try {
-        const counts = await db.message.groupBy({
-          by: ["status"],
-          where: { organizationId: conn.organizationId },
+        const grouped = await db.message.groupBy({
+          by: ["organizationId", "status"],
+          where: { organizationId: { in: uniqueOrgIds } },
           _count: { _all: true },
         });
 
-        let total = 0;
-        let sent = 0;
-        let delivered = 0;
-        let read = 0;
-        let failed = 0;
-
-        for (const c of counts) {
-          const countVal = c._count._all || 0;
-          total += countVal;
-          if (c.status === "sent") sent += countVal;
-          if (c.status === "delivered") delivered += countVal;
-          if (c.status === "read") read += countVal;
-          if (c.status === "failed") failed += countVal;
+        if (Array.isArray(grouped)) {
+          for (const row of grouped) {
+            const orgId =
+              row?.organizationId || (uniqueOrgIds.length === 1 ? uniqueOrgIds[0] : undefined);
+            if (!orgId) continue;
+            const entry = statsByOrg.get(orgId) || {
+              total: 0,
+              sent: 0,
+              delivered: 0,
+              read: 0,
+              failed: 0,
+            };
+            const countVal = Number(row._count?._all ?? 0);
+            entry.total += countVal;
+            if (row.status === "sent") entry.sent += countVal;
+            if (row.status === "delivered") entry.delivered += countVal;
+            if (row.status === "read") entry.read += countVal;
+            if (row.status === "failed") entry.failed += countVal;
+            statsByOrg.set(orgId, entry);
+          }
         }
-
-        stats = { total, sent, delivered, read, failed };
       } catch {
-        // Safe fallback if groupBy is unsupported
+        // Safe fallback if mock groupBy does not support multi-column grouping
       }
-
-      // Security requirement: Ensure NEVER returning accessToken or encryption artifacts
-      results.push({
-        id: conn.id,
-        organizationId: conn.organizationId,
-        organizationName: conn.organization?.name || "Workspace",
-        environment: conn.environment || "production",
-        status: conn.status || "disconnected",
-        phoneNumberId: conn.phoneNumberId,
-        displayPhoneNumber: conn.displayPhoneNumber,
-        verifiedName: conn.verifiedName,
-        wabaId: conn.wabaId,
-        lastCheckedAt: conn.lastCheckedAt ? new Date(conn.lastCheckedAt).toISOString() : null,
-        lastError: conn.lastError ? conn.lastError.replace(/EAA[A-Za-z0-9_]+/g, "[REDACTED_TOKEN]") : null,
-        stats,
-      });
     }
 
-    return results;
+    // Security requirement: Ensure NEVER returning accessToken or encryption artifacts
+    return rawConnections.map((conn) => ({
+      id: conn.id,
+      organizationId: conn.organizationId,
+      organizationName: conn.organization?.name || "Workspace",
+      environment: conn.environment || "production",
+      status: conn.status || "disconnected",
+      phoneNumberId: conn.phoneNumberId,
+      displayPhoneNumber: conn.displayPhoneNumber,
+      verifiedName: conn.verifiedName,
+      wabaId: conn.wabaId,
+      lastCheckedAt: conn.lastCheckedAt ? new Date(conn.lastCheckedAt).toISOString() : null,
+      lastError: conn.lastError ? conn.lastError.replace(/EAA[A-Za-z0-9_]+/g, "[REDACTED_TOKEN]") : null,
+      stats: statsByOrg.get(conn.organizationId) || {
+        total: 0,
+        sent: 0,
+        delivered: 0,
+        read: 0,
+        failed: 0,
+      },
+    }));
   } catch (error) {
     console.error("[AdminStore] Failed to list WhatsApp connections:", error);
     throw new Error("Unable to retrieve platform WhatsApp connections.");
@@ -1382,55 +1727,94 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
     let totalMessages = 0;
     let monthMessages = 0;
     let whatsapp = null;
+    let billingRow: Record<string, unknown> | null = null;
+    let subscriptionHistory: Awaited<ReturnType<typeof listSubscriptionHistory>> = [];
+    let recentAuditLogs: Array<Record<string, unknown>> = [];
 
-    if (orgId) {
-      try {
-        contactCount = await db.contact.count({ where: { organizationId: orgId } });
-        totalMessages = await db.message.count({ where: { organizationId: orgId } });
-        monthMessages = await db.message.count({
-          where: {
-            organizationId: orgId,
-            timestamp: { gte: getMonthStart() },
-          },
-        });
-      } catch {
-        // Fallback
-      }
+    const auditTargets = [userId, ...(orgId ? [orgId, `sub_${orgId}`] : [])];
 
-      try {
-        whatsapp = await db.whatsAppConnection.findFirst({
-          where: { organizationId: orgId, environment: "production" },
-          select: {
-            status: true,
-            phoneNumberId: true,
-            displayPhoneNumber: true,
-            verifiedName: true,
-            lastCheckedAt: true,
-            lastError: true,
-          },
-        });
-      } catch {
-        // Baseline fallback
-        const orgConn = await db.organization.findUnique({
-          where: { id: orgId },
-          select: { phoneNumberId: true, displayPhoneNumber: true, name: true },
-        }).catch(() => null);
+    const [
+      countsRes,
+      whatsappRes,
+      billingRes,
+      historyRes,
+      auditRes,
+    ] = await Promise.all([
+      orgId
+        ? Promise.all([
+            db.contact.count({ where: { organizationId: orgId } }).catch(() => 0),
+            db.message.count({ where: { organizationId: orgId } }).catch(() => 0),
+            db.message
+              .count({
+                where: {
+                  organizationId: orgId,
+                  timestamp: { gte: getMonthStart() },
+                },
+              })
+              .catch(() => 0),
+          ])
+        : Promise.resolve([0, 0, 0] as const),
+      orgId
+        ? (async () => {
+            try {
+              return await db.whatsAppConnection.findFirst({
+                where: { organizationId: orgId, environment: "production" },
+                select: {
+                  status: true,
+                  phoneNumberId: true,
+                  displayPhoneNumber: true,
+                  verifiedName: true,
+                  lastCheckedAt: true,
+                  lastError: true,
+                },
+              });
+            } catch {
+              const orgConn = await db.organization
+                .findUnique({
+                  where: { id: orgId },
+                  select: { phoneNumberId: true, displayPhoneNumber: true, name: true },
+                })
+                .catch(() => null);
+              if (orgConn?.phoneNumberId) {
+                return {
+                  status: "connected",
+                  phoneNumberId: orgConn.phoneNumberId,
+                  displayPhoneNumber: orgConn.displayPhoneNumber,
+                  verifiedName: orgConn.name,
+                  lastCheckedAt: null,
+                  lastError: null,
+                };
+              }
+              return null;
+            }
+          })()
+        : Promise.resolve(null),
+      orgId && db?.tenantBilling?.findUnique
+        ? db.tenantBilling.findUnique({ where: { organizationId: orgId } }).catch(() => null)
+        : Promise.resolve(null),
+      orgId ? listSubscriptionHistory(orgId, { limit: 15 }, db) : Promise.resolve([]),
+      db?.auditLog?.findMany
+        ? db.auditLog
+            .findMany({
+              where: { targetId: { in: auditTargets } },
+              orderBy: { createdAt: "desc" },
+              take: 15,
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
 
-        if (orgConn?.phoneNumberId) {
-          whatsapp = {
-            status: "connected",
-            phoneNumberId: orgConn.phoneNumberId,
-            displayPhoneNumber: orgConn.displayPhoneNumber,
-            verifiedName: orgConn.name,
-            lastCheckedAt: null,
-            lastError: null,
-          };
-        }
-      }
-    }
+    contactCount = countsRes[0];
+    totalMessages = countsRes[1];
+    monthMessages = countsRes[2];
+    whatsapp = whatsappRes;
+    billingRow = billingRes;
+    subscriptionHistory = historyRes;
+    recentAuditLogs = auditRes;
 
     const orgPlan = user.organization?.planTier || "starter";
     const monthlyLimit = user.organization?.monthlyLimit ?? (PLAN_LIMITS[orgPlan] || 5000);
+    const trial = calculateTrialState(billingRow || null, new Date());
 
     return {
       user: {
@@ -1452,6 +1836,19 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
             createdAt: user.organization.createdAt ? new Date(user.organization.createdAt).toISOString() : new Date().toISOString(),
           }
         : null,
+      trial,
+      billing: billingRow
+        ? {
+            billingCycle: String(billingRow.billingCycle || "monthly"),
+            amountCents: Number(billingRow.amountCents ?? 0),
+            currency: normalizeCurrency(billingRow.currency as string | undefined, DEFAULT_PLATFORM_CURRENCY),
+            paymentStatus: String(billingRow.paymentStatus || "pending"),
+            subscriptionStatus: String(billingRow.subscriptionStatus || "active"),
+            currentPeriodEnd: billingRow.currentPeriodEnd
+              ? new Date(billingRow.currentPeriodEnd as string | Date).toISOString()
+              : null,
+          }
+        : null,
       usage: {
         contacts: contactCount,
         totalMessages,
@@ -1468,6 +1865,8 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
         lastCheckedAt: null,
         lastError: null,
       },
+      subscriptionHistory,
+      auditLogs: recentAuditLogs,
     };
   } catch (error) {
     console.error("[AdminStore] Failed to get customer details:", error);
@@ -1481,48 +1880,45 @@ export interface AdminSubscriptionBillingItem {
   organizationName: string;
   status: string;
   planTier: string;
+  subscriptionPlanId: string | null;
   monthlyLimit: number;
   billingCycle: string;
   amountCents: number;
   currency: string;
   paymentStatus: string;
+  subscriptionStatus: string;
   paymentMethod: string;
+  discountPercent: number;
+  discountAmountPaise: number;
+  discountNotes: string | null;
   invoiceRef: string | null;
   notes: string | null;
   currentPeriodStart: string;
   currentPeriodEnd: string;
   lastPaidAt: string | null;
   autoRenew: boolean;
+  trial: TrialState;
   createdAt: string;
 }
 
 /**
- * Lists tenant subscriptions merged with persisted manual TenantBilling records.
+ * Lists tenant subscriptions merged with persisted TenantBilling records and live UTC trial state.
+ * Preserves explicit historical currency codes (never reinterprets USD rows as INR).
  * Degrades cleanly if the TenantBilling table has not yet been migrated.
  */
 export async function listSubscriptionsWithBilling(
   filters?: { search?: string; plan?: string },
   db: DbClient = prisma
-): Promise<{ subscriptions: AdminSubscriptionBillingItem[]; billingSchemaReady: boolean }> {
-  const orgs = await listOrganizations(filters, db);
+): Promise<{ subscriptions: AdminSubscriptionBillingItem[]; billingSchemaReady: boolean; defaultCurrency: string }> {
+  const [orgs, defaultCurrency] = await Promise.all([
+    listOrganizations(filters, db),
+    getPlatformDefaultCurrency(db),
+  ]);
   const defaultPeriodStart = getMonthStart().toISOString();
   const defaultPeriodEnd = getNextResetDate().toISOString();
+  const now = new Date();
 
-  let billingMap = new Map<
-    string,
-    {
-      billingCycle: string;
-      amountCents: number;
-      currency: string;
-      paymentStatus: string;
-      paymentMethod: string | null;
-      invoiceRef: string | null;
-      notes: string | null;
-      currentPeriodStart: Date | null;
-      currentPeriodEnd: Date | null;
-      lastPaidAt: Date | null;
-    }
-  >();
+  let billingMap = new Map<string, Record<string, unknown>>();
   let billingSchemaReady = true;
 
   try {
@@ -1545,7 +1941,9 @@ export async function listSubscriptionsWithBilling(
 
   const subscriptions: AdminSubscriptionBillingItem[] = orgs.map((org) => {
     const billing = billingMap.get(org.id);
-    const defaultAmountCents = (PLAN_PRICING[org.planTier] ?? 29) * 100;
+    const defaultAmountPaise = PLAN_PRICING_INR_PAISE[org.planTier] ?? 49900;
+    const trial = calculateTrialState(billing || null, now);
+    const currency = normalizeCurrency(billing?.currency as string | undefined, defaultCurrency);
 
     return {
       id: `sub_${org.id}`,
@@ -1553,40 +1951,51 @@ export async function listSubscriptionsWithBilling(
       organizationName: org.name,
       status: org.status === "active" ? "active" : "suspended",
       planTier: org.planTier,
+      subscriptionPlanId: billing?.subscriptionPlanId ? String(billing.subscriptionPlanId) : null,
       monthlyLimit: org.monthlyLimit,
-      billingCycle: billing?.billingCycle || "monthly",
-      amountCents: billing?.amountCents ?? defaultAmountCents,
-      currency: billing?.currency || "USD",
-      paymentStatus: billing?.paymentStatus || "paid",
-      paymentMethod: billing?.paymentMethod || "manual",
-      invoiceRef: billing?.invoiceRef || null,
-      notes: billing?.notes || null,
+      billingCycle: String(billing?.billingCycle || "monthly"),
+      amountCents: billing?.amountCents !== undefined ? Number(billing.amountCents) : defaultAmountPaise,
+      currency,
+      paymentStatus: String(billing?.paymentStatus || (trial.isTrialing ? "trial" : "pending")),
+      subscriptionStatus: String(
+        billing?.subscriptionStatus ||
+          (trial.isExpired ? "expired" : trial.isTrialing ? "trialing" : org.status || "active")
+      ),
+      paymentMethod: String(billing?.paymentMethod || "manual"),
+      discountPercent: Number(billing?.discountPercent ?? 0),
+      discountAmountPaise: Number(billing?.discountAmountPaise ?? 0),
+      discountNotes: billing?.discountNotes ? String(billing.discountNotes) : null,
+      invoiceRef: billing?.invoiceRef ? String(billing.invoiceRef) : null,
+      notes: billing?.notes ? String(billing.notes) : null,
       currentPeriodStart: billing?.currentPeriodStart
-        ? new Date(billing.currentPeriodStart).toISOString()
+        ? new Date(billing.currentPeriodStart as string | Date).toISOString()
         : defaultPeriodStart,
       currentPeriodEnd: billing?.currentPeriodEnd
-        ? new Date(billing.currentPeriodEnd).toISOString()
+        ? new Date(billing.currentPeriodEnd as string | Date).toISOString()
         : defaultPeriodEnd,
-      lastPaidAt: billing?.lastPaidAt ? new Date(billing.lastPaidAt).toISOString() : null,
-      autoRenew: true,
+      lastPaidAt: billing?.lastPaidAt ? new Date(billing.lastPaidAt as string | Date).toISOString() : null,
+      autoRenew: false,
+      trial,
       createdAt: org.createdAt,
     };
   });
 
-  return { subscriptions, billingSchemaReady };
+  return { subscriptions, billingSchemaReady, defaultCurrency };
 }
 
 const VALID_BILLING_CYCLES = new Set(["monthly", "quarterly", "annual", "custom"]);
 const VALID_PAYMENT_STATUSES = new Set(["paid", "pending", "overdue", "trial", "waived"]);
 
 /**
- * Updates organization plan/quota/status and persists manual TenantBilling metadata
- * (without requiring an external payment gateway).
+ * Updates organization plan/quota/status and persists TenantBilling metadata,
+ * optional discounts, period extensions, and SubscriptionHistory records.
+ * Preserves explicit currency (defaults to configurable platform currency INR when omitted).
  */
 export async function upsertTenantBilling(
   orgId: string,
   input: {
     planTier?: string;
+    subscriptionPlanId?: string | null;
     monthlyLimit?: number;
     status?: "active" | "suspended";
     billingCycle?: string;
@@ -1594,6 +2003,10 @@ export async function upsertTenantBilling(
     currency?: string;
     paymentStatus?: string;
     paymentMethod?: string;
+    discountPercent?: number;
+    discountAmountPaise?: number;
+    discountNotes?: string | null;
+    extendDays?: number;
     invoiceRef?: string | null;
     notes?: string | null;
     currentPeriodEnd?: string | null;
@@ -1602,88 +2015,205 @@ export async function upsertTenantBilling(
   admin: { adminId: string; adminEmail: string },
   db: DbClient = prisma
 ) {
+  const existingOrg = await db.organization
+    .findUnique({ where: { id: orgId }, select: { id: true, planTier: true, monthlyLimit: true } })
+    .catch(() => null);
+  const previousPlan = existingOrg?.planTier || null;
+
+  let resolvedPlan: {
+    id: string;
+    slug: string;
+    currency: string;
+    monthlyPricePaise: number;
+    annualPricePaise: number;
+    messageLimit: number;
+  } | null = null;
+
+  if (db?.subscriptionPlan?.findUnique) {
+    try {
+      if (input.subscriptionPlanId) {
+        resolvedPlan = await db.subscriptionPlan.findUnique({
+          where: { id: input.subscriptionPlanId },
+        });
+      } else if (input.planTier) {
+        resolvedPlan = await db.subscriptionPlan.findUnique({
+          where: { slug: input.planTier.trim().toLowerCase() },
+        });
+      }
+    } catch {
+      resolvedPlan = null;
+    }
+  }
+
+  const targetPlanSlug = resolvedPlan?.slug || input.planTier;
+  const targetLimit =
+    typeof input.monthlyLimit === "number"
+      ? input.monthlyLimit
+      : resolvedPlan?.messageLimit;
+
   const updatedOrg = await updateOrganization(
     orgId,
     {
-      planTier: input.planTier,
-      monthlyLimit: typeof input.monthlyLimit === "number" ? input.monthlyLimit : undefined,
+      planTier: targetPlanSlug,
+      monthlyLimit: targetLimit,
       status: input.status === "active" || input.status === "suspended" ? input.status : undefined,
     },
     admin,
     db
   );
 
-  const effectivePlan = updatedOrg.planTier || input.planTier || "starter";
+  const existingBilling = db?.tenantBilling?.findUnique
+    ? await db.tenantBilling.findUnique({ where: { organizationId: orgId } }).catch(() => null)
+    : null;
+
+  const effectivePlan = updatedOrg.planTier || targetPlanSlug || "starter";
   const billingCycle =
     input.billingCycle && VALID_BILLING_CYCLES.has(input.billingCycle.toLowerCase())
       ? input.billingCycle.toLowerCase()
-      : "monthly";
+      : existingBilling?.billingCycle || "monthly";
   const paymentStatus =
     input.paymentStatus && VALID_PAYMENT_STATUSES.has(input.paymentStatus.toLowerCase())
       ? input.paymentStatus.toLowerCase()
       : "paid";
-  const amountCents =
-    typeof input.amountCents === "number" && Number.isFinite(input.amountCents) && input.amountCents >= 0
-      ? Math.round(input.amountCents)
-      : (PLAN_PRICING[effectivePlan] ?? 29) * 100;
+
+  const defaultCurrency = await getPlatformDefaultCurrency(db);
   const currency =
     typeof input.currency === "string" && input.currency.trim()
       ? input.currency.trim().toUpperCase().slice(0, 6)
-      : "USD";
+      : existingBilling?.currency
+      ? normalizeCurrency(existingBilling.currency, defaultCurrency)
+      : resolvedPlan?.currency
+      ? normalizeCurrency(resolvedPlan.currency, defaultCurrency)
+      : defaultCurrency;
 
-  const parsedPeriodEnd = input.currentPeriodEnd ? new Date(input.currentPeriodEnd) : undefined;
+  const discountPercent =
+    typeof input.discountPercent === "number" && Number.isFinite(input.discountPercent)
+      ? Math.max(0, Math.min(100, Math.floor(input.discountPercent)))
+      : Number(existingBilling?.discountPercent ?? 0);
+  const discountAmountPaise =
+    typeof input.discountAmountPaise === "number" && Number.isFinite(input.discountAmountPaise)
+      ? Math.max(0, Math.round(input.discountAmountPaise))
+      : Number(existingBilling?.discountAmountPaise ?? 0);
+
+  let amountCents: number;
+  if (typeof input.amountCents === "number" && Number.isFinite(input.amountCents) && input.amountCents >= 0) {
+    amountCents = Math.round(input.amountCents);
+  } else {
+    const baseAmount = resolvedPlan
+      ? billingCycle === "annual"
+        ? resolvedPlan.annualPricePaise
+        : billingCycle === "quarterly"
+        ? resolvedPlan.monthlyPricePaise * 3
+        : resolvedPlan.monthlyPricePaise
+      : PLAN_PRICING_INR_PAISE[effectivePlan] ?? 49900;
+    amountCents = applyDiscountMinorUnits(baseAmount, discountPercent, discountAmountPaise);
+  }
+
+  let parsedPeriodEnd = input.currentPeriodEnd ? new Date(input.currentPeriodEnd) : undefined;
+  if (typeof input.extendDays === "number" && Number.isFinite(input.extendDays) && input.extendDays > 0) {
+    const baseEnd =
+      existingBilling?.currentPeriodEnd && new Date(existingBilling.currentPeriodEnd).getTime() > Date.now()
+        ? new Date(existingBilling.currentPeriodEnd)
+        : new Date();
+    parsedPeriodEnd = new Date(baseEnd.getTime() + Math.floor(input.extendDays) * MS_PER_DAY);
+  }
+
   const parsedLastPaidAt = input.lastPaidAt
     ? new Date(input.lastPaidAt)
     : paymentStatus === "paid"
     ? new Date()
     : undefined;
 
+  const isConvertingFromTrial =
+    paymentStatus !== "trial" &&
+    existingBilling?.trialStatus &&
+    (existingBilling.trialStatus === "active" ||
+      existingBilling.trialStatus === "expired" ||
+      existingBilling.trialStatus === "ended");
+
+  const nextSubscriptionStatus =
+    updatedOrg.status === "suspended"
+      ? "suspended"
+      : paymentStatus === "trial"
+      ? "trialing"
+      : "active";
+
   let billingPersisted = false;
   let billingRecord = null;
 
   if (db?.tenantBilling?.upsert) {
     try {
-      billingRecord = await db.tenantBilling.upsert({
-        where: { organizationId: orgId },
-        update: {
-          planTier: effectivePlan,
-          billingCycle,
-          amountCents,
-          currency,
-          paymentStatus,
-          paymentMethod: input.paymentMethod?.trim() || "manual",
-          invoiceRef: input.invoiceRef !== undefined ? input.invoiceRef?.trim() || null : undefined,
-          notes: input.notes !== undefined ? input.notes?.trim() || null : undefined,
-          ...(parsedPeriodEnd && !Number.isNaN(parsedPeriodEnd.getTime())
-            ? { currentPeriodEnd: parsedPeriodEnd }
-            : {}),
-          ...(parsedLastPaidAt && !Number.isNaN(parsedLastPaidAt.getTime())
-            ? { lastPaidAt: parsedLastPaidAt }
-            : {}),
-          updatedBy: admin.adminEmail,
-        },
-        create: {
-          organizationId: orgId,
-          planTier: effectivePlan,
-          billingCycle,
-          amountCents,
-          currency,
-          paymentStatus,
-          paymentMethod: input.paymentMethod?.trim() || "manual",
-          invoiceRef: input.invoiceRef?.trim() || null,
-          notes: input.notes?.trim() || null,
-          currentPeriodStart: getMonthStart(),
-          currentPeriodEnd:
-            parsedPeriodEnd && !Number.isNaN(parsedPeriodEnd.getTime())
-              ? parsedPeriodEnd
-              : getNextResetDate(),
-          lastPaidAt:
-            parsedLastPaidAt && !Number.isNaN(parsedLastPaidAt.getTime())
-              ? parsedLastPaidAt
-              : null,
-          updatedBy: admin.adminEmail,
-        },
-      });
+      const updatePayload: Record<string, unknown> = {
+        planTier: effectivePlan,
+        billingCycle,
+        amountCents,
+        currency,
+        paymentStatus,
+        paymentMethod: input.paymentMethod?.trim() || "manual",
+        invoiceRef: input.invoiceRef !== undefined ? input.invoiceRef?.trim() || null : undefined,
+        notes: input.notes !== undefined ? input.notes?.trim() || null : undefined,
+        ...(parsedPeriodEnd && !Number.isNaN(parsedPeriodEnd.getTime())
+          ? { currentPeriodEnd: parsedPeriodEnd }
+          : {}),
+        ...(parsedLastPaidAt && !Number.isNaN(parsedLastPaidAt.getTime())
+          ? { lastPaidAt: parsedLastPaidAt }
+          : {}),
+        updatedBy: admin.adminEmail,
+      };
+
+      const createPayload: Record<string, unknown> = {
+        organizationId: orgId,
+        planTier: effectivePlan,
+        billingCycle,
+        amountCents,
+        currency,
+        paymentStatus,
+        paymentMethod: input.paymentMethod?.trim() || "manual",
+        invoiceRef: input.invoiceRef?.trim() || null,
+        notes: input.notes?.trim() || null,
+        currentPeriodStart: getMonthStart(),
+        currentPeriodEnd:
+          parsedPeriodEnd && !Number.isNaN(parsedPeriodEnd.getTime())
+            ? parsedPeriodEnd
+            : getNextResetDate(),
+        lastPaidAt:
+          parsedLastPaidAt && !Number.isNaN(parsedLastPaidAt.getTime())
+            ? parsedLastPaidAt
+            : null,
+        updatedBy: admin.adminEmail,
+      };
+
+      // Attach extended SaaS billing columns
+      const extendedFields: Record<string, unknown> = {
+        subscriptionPlanId: resolvedPlan?.id ?? existingBilling?.subscriptionPlanId ?? null,
+        discountPercent,
+        discountAmountPaise,
+        discountNotes:
+          input.discountNotes !== undefined
+            ? input.discountNotes?.trim() || null
+            : existingBilling?.discountNotes ?? null,
+        subscriptionStatus: nextSubscriptionStatus,
+        ...(isConvertingFromTrial ? { trialStatus: "converted", trialUsed: true } : {}),
+      };
+
+      try {
+        billingRecord = await db.tenantBilling.upsert({
+          where: { organizationId: orgId },
+          update: { ...updatePayload, ...extendedFields },
+          create: { ...createPayload, ...extendedFields },
+        });
+      } catch (extErr) {
+        if (isMissingTableOrColumnError(extErr)) {
+          // Retry with v1 TenantBilling columns if extended columns are not yet migrated
+          billingRecord = await db.tenantBilling.upsert({
+            where: { organizationId: orgId },
+            update: updatePayload,
+            create: createPayload,
+          });
+        } else {
+          throw extErr;
+        }
+      }
       billingPersisted = true;
     } catch (billingErr) {
       if (!isMissingTableOrColumnError(billingErr)) {
@@ -1692,6 +2222,46 @@ export async function upsertTenantBilling(
       console.warn(
         "[AdminStore] TenantBilling table missing (pre-migration); organization plan/quota saved."
       );
+    }
+  }
+
+  if (db?.subscriptionHistory?.create) {
+    try {
+      const eventType =
+        input.extendDays && input.extendDays > 0
+          ? "SUBSCRIPTION_EXTENDED"
+          : isConvertingFromTrial
+          ? "TRIAL_CONVERTED"
+          : previousPlan && previousPlan !== effectivePlan
+          ? "PLAN_CHANGED"
+          : "SUBSCRIPTION_UPDATED";
+
+      await db.subscriptionHistory.create({
+        data: {
+          organizationId: orgId,
+          eventType,
+          previousPlanSlug: previousPlan,
+          newPlanSlug: effectivePlan,
+          billingCycle,
+          amountPaise: amountCents,
+          discountPercent,
+          currency,
+          paymentStatus,
+          periodStart: billingRecord?.currentPeriodStart || getMonthStart(),
+          periodEnd: billingRecord?.currentPeriodEnd || parsedPeriodEnd || getNextResetDate(),
+          notes:
+            input.notes?.trim() ||
+            (input.extendDays
+              ? `Subscription extended by ${input.extendDays} day(s).`
+              : `Subscription updated to ${effectivePlan} (${billingCycle}).`),
+          actorId: admin.adminId,
+          actorEmail: admin.adminEmail,
+        },
+      });
+    } catch (histErr) {
+      if (!isMissingTableOrColumnError(histErr)) {
+        console.warn("[AdminStore] Could not record SubscriptionHistory:", histErr);
+      }
     }
   }
 
@@ -1709,27 +2279,37 @@ export async function upsertTenantBilling(
         billingCycle,
         amountCents,
         currency,
+        discountPercent,
+        discountAmountPaise,
         paymentStatus,
         paymentMethod: input.paymentMethod || "manual",
         invoiceRef: input.invoiceRef ?? null,
+        extendDays: input.extendDays ?? null,
         billingPersisted,
       },
     },
     db
   );
 
+  invalidateAdminMetricsCache();
+
   return {
     id: `sub_${orgId}`,
     organizationId: orgId,
     organizationName: updatedOrg.name,
     planTier: effectivePlan,
+    subscriptionPlanId: billingRecord?.subscriptionPlanId ?? resolvedPlan?.id ?? null,
     monthlyLimit: updatedOrg.monthlyLimit ?? (PLAN_LIMITS[effectivePlan] || 5000),
     status: updatedOrg.status || "active",
     billingCycle: billingRecord?.billingCycle || billingCycle,
     amountCents: billingRecord?.amountCents ?? amountCents,
     currency: billingRecord?.currency || currency,
     paymentStatus: billingRecord?.paymentStatus || paymentStatus,
+    subscriptionStatus: billingRecord?.subscriptionStatus || nextSubscriptionStatus,
     paymentMethod: billingRecord?.paymentMethod || input.paymentMethod || "manual",
+    discountPercent: billingRecord?.discountPercent ?? discountPercent,
+    discountAmountPaise: billingRecord?.discountAmountPaise ?? discountAmountPaise,
+    discountNotes: billingRecord?.discountNotes ?? input.discountNotes ?? null,
     invoiceRef: billingRecord?.invoiceRef ?? input.invoiceRef ?? null,
     notes: billingRecord?.notes ?? input.notes ?? null,
     currentPeriodEnd: billingRecord?.currentPeriodEnd

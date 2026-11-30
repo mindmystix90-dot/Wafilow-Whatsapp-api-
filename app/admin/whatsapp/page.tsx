@@ -2,7 +2,13 @@
 
 import { useEffect, useState, useCallback } from "react";
 import AdminLayout from "@/components/AdminLayout";
-import { AdminAlert, AdminBadge } from "@/components/admin/AdminUI";
+import {
+  AdminAlert,
+  AdminBadge,
+  AdminEmptyState,
+  AdminPagination,
+  AdminSkeletonRows,
+} from "@/components/admin/AdminUI";
 import {
   Search,
   RefreshCw,
@@ -10,6 +16,7 @@ import {
   XCircle,
   Building2,
   ShieldCheck,
+  Smartphone,
 } from "lucide-react";
 
 interface AdminWhatsAppConnectionItem {
@@ -33,6 +40,8 @@ interface AdminWhatsAppConnectionItem {
   };
 }
 
+const PAGE_SIZE = 10;
+
 export default function AdminWhatsAppOverviewPage() {
   const [connections, setConnections] = useState<AdminWhatsAppConnectionItem[]>(
     []
@@ -41,11 +50,13 @@ export default function AdminWhatsAppOverviewPage() {
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [page, setPage] = useState(1);
 
   const loadConnections = useCallback(async () => {
     try {
       const res = await fetch("/api/admin/whatsapp");
-      if (!res.ok) throw new Error("Failed to load WhatsApp fleet connections.");
+      if (!res.ok)
+        throw new Error("Failed to load WhatsApp fleet connections.");
       const data = await res.json();
       setConnections(data.connections || []);
       setError(null);
@@ -92,6 +103,13 @@ export default function AdminWhatsAppOverviewPage() {
     return true;
   });
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const paginated = filtered.slice(
+    (safePage - 1) * PAGE_SIZE,
+    safePage * PAGE_SIZE
+  );
+
   const connectedCount = connections.filter(
     (c) => c.status === "connected"
   ).length;
@@ -109,7 +127,7 @@ export default function AdminWhatsAppOverviewPage() {
           type="button"
           onClick={handleRefresh}
           disabled={loading}
-          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
+          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
         >
           <RefreshCw
             className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`}
@@ -127,73 +145,73 @@ export default function AdminWhatsAppOverviewPage() {
       )}
 
       {/* Fleet Summary Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-1">
-          <span className="text-[10px] uppercase font-semibold text-slate-400">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-1">
+          <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500">
             Total WABAs
           </span>
-          <div className="text-2xl font-bold text-white">
-            {loading ? "..." : connections.length}
+          <div className="text-2xl font-bold text-slate-900 tabular-nums">
+            {loading ? "—" : connections.length}
           </div>
-          <span className="text-[11px] text-slate-500">
+          <span className="text-xs text-slate-500">
             Configured tenant links
           </span>
         </div>
 
-        <div className="p-4 rounded-2xl bg-emerald-950/20 border border-emerald-800/40 space-y-1">
-          <span className="text-[10px] uppercase font-semibold text-emerald-400">
+        <div className="p-4 rounded-2xl bg-white border border-emerald-200 shadow-xs space-y-1">
+          <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-700">
             Connected
           </span>
-          <div className="text-2xl font-bold text-emerald-300">
-            {loading ? "..." : connectedCount}
+          <div className="text-2xl font-bold text-emerald-700 tabular-nums">
+            {loading ? "—" : connectedCount}
           </div>
-          <span className="text-[11px] text-emerald-500">
-            Registered numbers
-          </span>
+          <span className="text-xs text-slate-500">Registered numbers</span>
         </div>
 
-        <div className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-1">
-          <span className="text-[10px] uppercase font-semibold text-slate-400">
+        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-1">
+          <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500">
             Disconnected
           </span>
-          <div className="text-2xl font-bold text-slate-400">
-            {loading ? "..." : disconnectedCount}
+          <div className="text-2xl font-bold text-slate-700 tabular-nums">
+            {loading ? "—" : disconnectedCount}
           </div>
-          <span className="text-[11px] text-slate-500">
-            Pending onboarding
-          </span>
+          <span className="text-xs text-slate-500">Pending onboarding</span>
         </div>
 
-        <div className="p-4 rounded-2xl bg-rose-950/20 border border-rose-800/40 space-y-1">
-          <span className="text-[10px] uppercase font-semibold text-rose-400">
+        <div className="p-4 rounded-2xl bg-white border border-rose-200 shadow-xs space-y-1">
+          <span className="text-[11px] uppercase tracking-wider font-semibold text-rose-700">
             Degraded
           </span>
-          <div className="text-2xl font-bold text-rose-300">
-            {loading ? "..." : errorCount}
+          <div className="text-2xl font-bold text-rose-700 tabular-nums">
+            {loading ? "—" : errorCount}
           </div>
-          <span className="text-[11px] text-rose-400">
-            Needs re-auth or PIN
-          </span>
+          <span className="text-xs text-slate-500">Needs re-auth or PIN</span>
         </div>
       </div>
 
       {/* Search and Filters */}
       <div className="flex flex-col sm:flex-row gap-3">
         <div className="relative flex-1 min-w-0">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
+          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
             placeholder="Search by workspace, phone number, Phone ID, or WABA ID..."
-            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-xs bg-slate-900 border border-slate-800 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500"
+            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-xs bg-white border border-slate-300 text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
           />
         </div>
 
         <select
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="px-3 py-2.5 rounded-xl text-xs bg-slate-900 border border-slate-800 text-slate-200 focus:outline-none focus:border-amber-500"
+          onChange={(e) => {
+            setStatusFilter(e.target.value);
+            setPage(1);
+          }}
+          className="px-3.5 py-2.5 rounded-xl text-xs bg-white border border-slate-300 text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
         >
           <option value="all">All Statuses</option>
           <option value="connected">Connected</option>
@@ -205,15 +223,19 @@ export default function AdminWhatsAppOverviewPage() {
       {/* Mobile Card View */}
       <div className="md:hidden space-y-3">
         {loading && connections.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500 bg-slate-900/80 border border-slate-800 rounded-2xl">
-            Loading WhatsApp fleet connections...
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <AdminSkeletonRows rows={4} />
           </div>
-        ) : filtered.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500 bg-slate-900/80 border border-slate-800 rounded-2xl">
-            No WhatsApp connections match your search.
+        ) : paginated.length === 0 ? (
+          <div className="bg-white border border-slate-200 rounded-2xl">
+            <AdminEmptyState
+              icon={<Smartphone className="w-5 h-5" />}
+              title="No WhatsApp connections found"
+              description="Try clearing your search term or status filter."
+            />
           </div>
         ) : (
-          filtered.map((conn) => {
+          paginated.map((conn) => {
             const total = conn.stats.total;
             const deliveredRate =
               total > 0
@@ -224,14 +246,14 @@ export default function AdminWhatsAppOverviewPage() {
             return (
               <div
                 key={conn.id}
-                className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3"
+                className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-3"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="font-bold text-sm text-white truncate">
+                    <div className="font-bold text-sm text-slate-900 truncate">
                       {conn.organizationName}
                     </div>
-                    <div className="text-xs font-mono text-slate-300 mt-0.5">
+                    <div className="text-xs font-mono text-slate-600 mt-0.5">
                       {conn.displayPhoneNumber || "Number not set"}
                     </div>
                   </div>
@@ -248,19 +270,19 @@ export default function AdminWhatsAppOverviewPage() {
                   </AdminBadge>
                 </div>
 
-                <div className="text-[11px] font-mono text-slate-400 space-y-0.5 break-all">
+                <div className="text-[11px] font-mono text-slate-500 space-y-0.5 break-all">
                   <div>PID: {conn.phoneNumberId || "—"}</div>
                   <div>WABA: {conn.wabaId || "—"}</div>
                 </div>
 
-                <div className="flex items-center justify-between text-[11px] pt-2 border-t border-slate-800/80">
-                  <span className="text-slate-300">
+                <div className="flex items-center justify-between text-[11px] pt-2 border-t border-slate-100 tabular-nums">
+                  <span className="text-slate-700">
                     {total.toLocaleString()} msgs ·{" "}
-                    <span className="text-emerald-400 font-semibold">
+                    <span className="text-emerald-700 font-semibold">
                       {deliveredRate}% delivered
                     </span>
                   </span>
-                  <span className="text-rose-400">
+                  <span className="text-rose-700 font-medium">
                     {conn.stats.failed} failed
                   </span>
                 </div>
@@ -268,163 +290,178 @@ export default function AdminWhatsAppOverviewPage() {
             );
           })
         )}
+
+        {filtered.length > PAGE_SIZE && (
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <AdminPagination
+              page={safePage}
+              pageSize={PAGE_SIZE}
+              total={filtered.length}
+              onPageChange={setPage}
+            />
+          </div>
+        )}
       </div>
 
       {/* Desktop Table View */}
-      <div className="hidden md:block bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-950/60 border-b border-slate-800 text-slate-400 font-semibold uppercase tracking-wider text-[10px]">
-              <tr>
-                <th className="p-4">Workspace & Account</th>
-                <th className="p-4">Phone Number</th>
-                <th className="p-4">Phone ID / WABA</th>
-                <th className="p-4">Status</th>
-                <th className="p-4">Delivery Telemetry</th>
-                <th className="p-4 text-right">Last Verified</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60 text-slate-300">
-              {loading && connections.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="p-8 text-center text-slate-500">
-                    Loading WhatsApp fleet connections...
-                  </td>
-                </tr>
-              ) : filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="p-8 text-center text-slate-500">
-                    No WhatsApp connections match your search.
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((conn) => {
-                  const isConnected = conn.status === "connected";
-                  const isError = conn.status === "error";
+      <div className="hidden md:block bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+        {loading && connections.length === 0 ? (
+          <AdminSkeletonRows rows={6} />
+        ) : paginated.length === 0 ? (
+          <AdminEmptyState
+            icon={<Smartphone className="w-5 h-5" />}
+            title="No WhatsApp connections found"
+            description="No tenant WhatsApp Business Accounts match your current filters."
+          />
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold uppercase tracking-wider text-[10px]">
+                  <tr>
+                    <th className="p-4">Workspace & Account</th>
+                    <th className="p-4">Phone Number</th>
+                    <th className="p-4">Phone ID / WABA</th>
+                    <th className="p-4">Status</th>
+                    <th className="p-4">Delivery Telemetry</th>
+                    <th className="p-4 text-right">Last Verified</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {paginated.map((conn) => {
+                    const isConnected = conn.status === "connected";
+                    const isError = conn.status === "error";
 
-                  const total = conn.stats.total;
-                  const deliveredRate =
-                    total > 0
-                      ? Math.round(
-                          ((conn.stats.delivered + conn.stats.read) / total) *
-                            100
-                        )
-                      : 100;
+                    const total = conn.stats.total;
+                    const deliveredRate =
+                      total > 0
+                        ? Math.round(
+                            ((conn.stats.delivered + conn.stats.read) / total) *
+                              100
+                          )
+                        : 100;
 
-                  return (
-                    <tr
-                      key={conn.id}
-                      className="hover:bg-slate-800/30 transition-colors"
-                    >
-                      <td className="p-4">
-                        <div className="flex items-center gap-2">
-                          <Building2 className="w-3.5 h-3.5 text-indigo-400" />
-                          <span className="font-semibold text-white">
-                            {conn.organizationName}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                          ID: {conn.organizationId}
-                        </div>
-                      </td>
-
-                      <td className="p-4">
-                        <div className="font-semibold text-slate-200">
-                          {conn.displayPhoneNumber || "Not Set"}
-                        </div>
-                        {conn.verifiedName && (
-                          <div className="text-[10px] text-emerald-400 flex items-center gap-1 mt-0.5">
-                            <ShieldCheck className="w-3 h-3" />
-                            <span>{conn.verifiedName}</span>
+                    return (
+                      <tr
+                        key={conn.id}
+                        className="hover:bg-slate-50/80 transition-colors"
+                      >
+                        <td className="p-4">
+                          <div className="flex items-center gap-2">
+                            <Building2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span className="font-semibold text-slate-900">
+                              {conn.organizationName}
+                            </span>
                           </div>
-                        )}
-                      </td>
+                          <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                            ID: {conn.organizationId}
+                          </div>
+                        </td>
 
-                      <td className="p-4 font-mono text-[11px] space-y-0.5">
-                        <div className="text-slate-300">
-                          <span className="text-slate-500 text-[10px]">
-                            PID:{" "}
-                          </span>
-                          {conn.phoneNumberId || "—"}
-                        </div>
-                        <div className="text-slate-400">
-                          <span className="text-slate-500 text-[10px]">
-                            WABA:{" "}
-                          </span>
-                          {conn.wabaId || "—"}
-                        </div>
-                      </td>
-
-                      <td className="p-4">
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase font-mono border ${
-                            isConnected
-                              ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
-                              : isError
-                              ? "bg-rose-500/10 text-rose-400 border-rose-500/30"
-                              : "bg-slate-800 text-slate-400 border-slate-700"
-                          }`}
-                        >
-                          {isConnected ? (
-                            <>
-                              <CheckCircle2 className="w-3 h-3" /> Connected
-                            </>
-                          ) : isError ? (
-                            <>
-                              <XCircle className="w-3 h-3" /> Degraded
-                            </>
-                          ) : (
-                            "Disconnected"
+                        <td className="p-4">
+                          <div className="font-semibold text-slate-900 tabular-nums">
+                            {conn.displayPhoneNumber || "Not Set"}
+                          </div>
+                          {conn.verifiedName && (
+                            <div className="text-[10px] text-emerald-700 flex items-center gap-1 mt-0.5">
+                              <ShieldCheck className="w-3 h-3" />
+                              <span>{conn.verifiedName}</span>
+                            </div>
                           )}
-                        </span>
-                        {conn.lastError && (
-                          <div
-                            className="text-[10px] text-rose-400 mt-1 max-w-xs truncate"
-                            title={conn.lastError}
-                          >
-                            {conn.lastError}
+                        </td>
+
+                        <td className="p-4 font-mono text-[11px] space-y-0.5">
+                          <div className="text-slate-700">
+                            <span className="text-slate-400 text-[10px]">
+                              PID:{" "}
+                            </span>
+                            {conn.phoneNumberId || "—"}
                           </div>
-                        )}
-                      </td>
+                          <div className="text-slate-500">
+                            <span className="text-slate-400 text-[10px]">
+                              WABA:{" "}
+                            </span>
+                            {conn.wabaId || "—"}
+                          </div>
+                        </td>
 
-                      <td className="p-4">
-                        <div className="text-[11px] font-medium text-slate-200 flex items-center gap-2">
-                          <span>{total.toLocaleString()} total</span>
-                          <span className="text-emerald-400 font-semibold">
-                            {deliveredRate}% deliv.
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-0.5">
-                          <span className="text-slate-400">
-                            {conn.stats.sent} sent
-                          </span>
-                          <span>•</span>
-                          <span className="text-rose-400">
-                            {conn.stats.failed} failed
-                          </span>
-                        </div>
-                      </td>
+                        <td className="p-4">
+                          <AdminBadge
+                            tone={
+                              isConnected
+                                ? "emerald"
+                                : isError
+                                ? "rose"
+                                : "slate"
+                            }
+                          >
+                            {isConnected ? (
+                              <>
+                                <CheckCircle2 className="w-3 h-3" /> Connected
+                              </>
+                            ) : isError ? (
+                              <>
+                                <XCircle className="w-3 h-3" /> Degraded
+                              </>
+                            ) : (
+                              "Disconnected"
+                            )}
+                          </AdminBadge>
+                          {conn.lastError && (
+                            <div
+                              className="text-[10px] text-rose-600 mt-1 max-w-xs truncate"
+                              title={conn.lastError}
+                            >
+                              {conn.lastError}
+                            </div>
+                          )}
+                        </td>
 
-                      <td className="p-4 text-right text-slate-400 text-[11px]">
-                        {conn.lastCheckedAt
-                          ? new Date(conn.lastCheckedAt).toLocaleString()
-                          : "Auto-synced"}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                        <td className="p-4 tabular-nums">
+                          <div className="text-[11px] font-medium text-slate-900 flex items-center gap-2">
+                            <span>{total.toLocaleString()} total</span>
+                            <span className="text-emerald-700 font-semibold">
+                              {deliveredRate}% deliv.
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-[10px] text-slate-500 mt-0.5">
+                            <span>{conn.stats.sent} sent</span>
+                            <span>•</span>
+                            <span className="text-rose-600 font-medium">
+                              {conn.stats.failed} failed
+                            </span>
+                          </div>
+                        </td>
+
+                        <td className="p-4 text-right text-slate-500 text-[11px] tabular-nums">
+                          {conn.lastCheckedAt
+                            ? new Date(conn.lastCheckedAt).toLocaleString()
+                            : "Auto-synced"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <AdminPagination
+              page={safePage}
+              pageSize={PAGE_SIZE}
+              total={filtered.length}
+              onPageChange={setPage}
+            />
+          </>
+        )}
       </div>
 
       {/* Security Isolation Notice */}
-      <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-start sm:items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+          <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
           <span>
-            WhatsApp access tokens and webhook secrets are encrypted with AES-256-GCM and never returned in administrative API payloads.
+            WhatsApp access tokens and webhook secrets are encrypted with
+            AES-256-GCM and never returned in administrative API payloads.
           </span>
         </div>
         <AdminBadge tone="slate">Meta Cloud API</AdminBadge>

@@ -26,7 +26,7 @@ export default function CampaignsPage() {
 
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 mb-4">
             <Clock className="w-3.5 h-3.5" />
-            Coming Soon • Post Meta App Review
+            Coming Soon
           </div>
 
           <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white tracking-tight">
@@ -34,7 +34,7 @@ export default function CampaignsPage() {
           </h2>
 
           <p className="mt-3 text-sm sm:text-base text-slate-600 dark:text-slate-400 max-w-xl mx-auto leading-relaxed">
-            WhatsApp Business Cloud API enforces strict tier limits for unsolicited outbound broadcasts. During this MVP evaluation phase, broadcast scheduling is queued while the app undergoes Meta App Review for Tier 2 messaging volume (10,000 conversations/24h).
+            Scheduled WhatsApp Business broadcasts with audience segmentation and volume tier controls are coming soon to your workspace.
           </p>
 
           {/* Active Features Available Today */}
@@ -72,7 +72,7 @@ export default function CampaignsPage() {
                 </div>
                 <div className="font-semibold text-sm text-slate-900 dark:text-white">Send Test Ping</div>
                 <p className="text-xs text-slate-500 mt-1">
-                  Dispatch real verified WhatsApp Cloud API template pings to any phone number.
+                  Send verified WhatsApp Business template test messages to any phone number.
                 </p>
               </Link>
             </div>

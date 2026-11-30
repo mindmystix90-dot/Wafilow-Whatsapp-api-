@@ -93,7 +93,7 @@ export default function HeroProductScene3D() {
               <span className="ml-3 text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-2">
                 <span className="font-extrabold text-slate-900 dark:text-white">Wafilow CRM</span>
                 <span className="text-slate-400">·</span>
-                <span className="text-slate-500 font-mono text-[11px]">Meta Cloud API</span>
+                <span className="text-slate-500 font-mono text-[11px]">WhatsApp Business</span>
               </span>
             </div>
 
@@ -183,14 +183,14 @@ export default function HeroProductScene3D() {
                 </p>
               </div>
 
-              {/* Quick Coexistence status in sidebar */}
+              {/* Quick Mobile Sync status in sidebar */}
               <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-900/80 border border-slate-200/60 dark:border-slate-800/60 text-[11px] space-y-1 mt-4">
                 <div className="flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-200">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  <span>Coexistence Bridge</span>
+                  <span>Mobile + Web Sync</span>
                 </div>
                 <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
-                  Mobile WhatsApp Business app and Wafilow Cloud API synchronized via Meta Webhooks.
+                  Keep your WhatsApp Business mobile app and Wafilow workspace synced in real time.
                 </p>
               </div>
             </div>
@@ -233,7 +233,7 @@ export default function HeroProductScene3D() {
                   {/* System Context Note */}
                   <div className="flex justify-center my-1">
                     <span className="text-[10px] text-slate-400 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800/60 px-2 py-0.5 rounded-full">
-                      Inbound via Meta Cloud API Webhook
+                      Inbound via WhatsApp Business
                     </span>
                   </div>
 
@@ -249,11 +249,11 @@ export default function HeroProductScene3D() {
                     </div>
                   </div>
 
-                  {/* Mobile App Echo Notification */}
+                  {/* Mobile App Sync Notification */}
                   <div className="flex items-center gap-2 p-2 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200/60 dark:border-emerald-800/50 text-[11px] text-emerald-800 dark:text-emerald-300">
                     <Smartphone className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
                     <span>
-                      <strong>Coexistence Echo:</strong> Synchronized with agent&apos;s mobile WhatsApp Business app in real-time.
+                      <strong>Mobile Sync:</strong> Synchronized with agent&apos;s WhatsApp Business app in real time.
                     </span>
                   </div>
                 </div>
@@ -304,7 +304,7 @@ export default function HeroProductScene3D() {
                 <div className="p-4 space-y-2 flex-1 font-mono text-[11px]">
                   <div className="p-3 rounded-xl bg-slate-900 text-slate-100 border border-slate-800 space-y-1.5 overflow-hidden">
                     <div className="flex items-center justify-between text-[10px] text-slate-400 border-b border-slate-800 pb-1">
-                      <span>POST /api/webhook (Meta Cloud API)</span>
+                      <span>POST /api/webhook (WhatsApp Business)</span>
                       <span className="text-emerald-400">200 OK · 18ms</span>
                     </div>
                     <pre className="text-[10px] text-indigo-300 leading-relaxed overflow-x-auto">
@@ -332,7 +332,7 @@ export default function HeroProductScene3D() {
                 <input
                   type="text"
                   readOnly
-                  value="Reply using WhatsApp Cloud API or send pre-approved HSM template..."
+                  value="Reply over WhatsApp Business or send an approved template..."
                   className="flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-400 focus:outline-hidden"
                 />
                 <button
@@ -347,7 +347,7 @@ export default function HeroProductScene3D() {
           </div>
         </div>
 
-        {/* FLOATING CARD 1: Dual Coexistence Badge (Z: 60px) */}
+        {/* FLOATING CARD 1: Mobile + Web Sync Badge (Z: 60px) */}
         <div
           className="absolute -top-5 -left-4 sm:-top-8 sm:-left-8 p-3.5 rounded-2xl bg-white/95 dark:bg-[#0f172a]/95 backdrop-blur-md border border-emerald-500/30 shadow-xl shadow-emerald-950/20 flex items-center gap-3 transition-transform duration-300 hidden sm:flex"
           style={{
@@ -359,16 +359,16 @@ export default function HeroProductScene3D() {
           </div>
           <div className="text-left">
             <div className="flex items-center gap-1.5">
-              <span className="font-extrabold text-xs text-slate-900 dark:text-white">Dual Coexistence</span>
+              <span className="font-extrabold text-xs text-slate-900 dark:text-white">Mobile + Web Sync</span>
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
             </div>
             <p className="text-[10px] text-slate-500 dark:text-slate-400">
-              WhatsApp Business App + Cloud API active together
+              WhatsApp Business App + Wafilow active together
             </p>
           </div>
         </div>
 
-        {/* FLOATING CARD 2: Meta Cloud API Verified Pill (Z: 85px) */}
+        {/* FLOATING CARD 2: WhatsApp Connected Pill (Z: 85px) */}
         <div
           className="absolute -bottom-6 -right-4 sm:-bottom-8 sm:-right-6 p-4 rounded-2xl bg-white/95 dark:bg-[#0f172a]/95 backdrop-blur-md border border-indigo-500/30 shadow-xl shadow-indigo-950/25 flex items-center gap-3.5 transition-transform duration-300"
           style={{
@@ -380,13 +380,13 @@ export default function HeroProductScene3D() {
           </div>
           <div className="text-left">
             <div className="flex items-center gap-2">
-              <span className="font-extrabold text-xs text-slate-900 dark:text-white">Meta Cloud API</span>
+              <span className="font-extrabold text-xs text-slate-900 dark:text-white">WhatsApp Business</span>
               <span className="text-[9px] font-mono font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950 px-1.5 py-0.5 rounded">
-                Direct Integration
+                WhatsApp Connected
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Embedded Signup · Business App Coexistence
+              One-Click Setup · Mobile &amp; Web Sync
             </p>
           </div>
         </div>
