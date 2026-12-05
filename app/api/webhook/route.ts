@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { resolveOrganizationAndConnectionForWebhook } from "@/lib/whatsapp";
+import { resolveOrganizationAndConnectionForWebhook, WhatsAppEnvironment } from "@/lib/whatsapp";
+import { dispatchAutomationEvent } from "@/lib/automation-engine";
 import crypto from "crypto";
 
 export function verifyMetaSignature(
@@ -236,6 +237,7 @@ async function persistWebhookMessage(params: {
     return { skipped: true };
   }
 
+  const isNewContact = !existingContact;
   let contact;
   if (existingContact) {
     contact = await prisma.contact.update({
@@ -265,24 +267,33 @@ async function persistWebhookMessage(params: {
     });
   }
 
-  await prisma.message.create({
-    data: {
-      contactId: contact.id,
-      organizationId: orgId,
-      environment,
-      wamId,
-      direction,
-      content: contentText,
-      type: msgType || "text",
-      status,
-      timestamp: msgTimestamp,
-    },
-  });
+  try {
+    await prisma.message.create({
+      data: {
+        contactId: contact.id,
+        organizationId: orgId,
+        environment,
+        wamId,
+        direction,
+        content: contentText,
+        type: msgType || "text",
+        status,
+        timestamp: msgTimestamp,
+      },
+    });
+  } catch (createErr: unknown) {
+    // Handle concurrent duplicate webhook race cleanly via unique wamId constraint
+    if ((createErr as { code?: string })?.code === "P2002") {
+      return { skipped: true };
+    }
+    throw createErr;
+  }
 
   const existingConv = await prisma.conversation.findFirst({
     where: { contactId: contact.id, organizationId: orgId, environment },
   });
 
+  let conversationId: string;
   if (existingConv) {
     const latestTimestamp =
       existingConv.lastMessageAt && existingConv.lastMessageAt > msgTimestamp
@@ -293,8 +304,9 @@ async function persistWebhookMessage(params: {
       where: { id: existingConv.id },
       data: { lastMessageAt: latestTimestamp, status: "open" },
     });
+    conversationId = existingConv.id;
   } else {
-    await prisma.conversation.create({
+    const createdConv = await prisma.conversation.create({
       data: {
         contactId: contact.id,
         organizationId: orgId,
@@ -303,12 +315,18 @@ async function persistWebhookMessage(params: {
         status: "open",
       },
     });
+    conversationId = createdConv.id;
   }
 
   console.log(
     `[Meta Webhook] Stored ${direction} message ${wamId} [${environment.toUpperCase()}] in Org ${orgName}`
   );
-  return { skipped: false };
+  return {
+    skipped: false,
+    contactId: contact.id,
+    conversationId,
+    isNewContact,
+  };
 }
 
 /**
@@ -423,7 +441,8 @@ export async function POST(req: NextRequest) {
                 : new Date();
 
               try {
-                await persistWebhookMessage({
+                const contentText = extractMessageContent(msg);
+                const persisted = await persistWebhookMessage({
                   wamId: msg.id,
                   orgId,
                   orgName: resolved.name,
@@ -431,7 +450,7 @@ export async function POST(req: NextRequest) {
                   targetCustomerPhone,
                   contactName,
                   direction: isEcho ? "outbound" : "inbound",
-                  contentText: extractMessageContent(msg),
+                  contentText,
                   msgType: msg.type || "text",
                   status: "delivered",
                   msgTimestamp,
@@ -442,6 +461,40 @@ export async function POST(req: NextRequest) {
                       ? "WhatsApp Coexistence Echo"
                       : "WhatsApp Inbound",
                 });
+
+                // Dispatch tenant-scoped automations ONLY for fresh, non-duplicate inbound messages
+                if (!persisted.skipped && !isEcho && persisted.contactId) {
+                  const envTyped: WhatsAppEnvironment =
+                    environment === "sandbox" ? "sandbox" : "production";
+
+                  if (persisted.isNewContact) {
+                    await dispatchAutomationEvent({
+                      organizationId: orgId,
+                      environment: envTyped,
+                      triggerType: "new_contact",
+                      eventId: `contact:${persisted.contactId}`,
+                      contactId: persisted.contactId,
+                      conversationId: persisted.conversationId,
+                      messageContent: contentText,
+                      messageType: msg.type || "text",
+                    }).catch((autoErr) => {
+                      console.error("[Meta Webhook] new_contact automation error:", autoErr);
+                    });
+                  }
+
+                  await dispatchAutomationEvent({
+                    organizationId: orgId,
+                    environment: envTyped,
+                    triggerType: "incoming_message",
+                    eventId: msg.id,
+                    contactId: persisted.contactId,
+                    conversationId: persisted.conversationId,
+                    messageContent: contentText,
+                    messageType: msg.type || "text",
+                  }).catch((autoErr) => {
+                    console.error("[Meta Webhook] incoming_message automation error:", autoErr);
+                  });
+                }
               } catch (saveErr) {
                 console.error("[Meta Webhook] Error persisting message:", saveErr);
               }

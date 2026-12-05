@@ -46,11 +46,12 @@ model User {
   sessionVersion      Int                  @default(1)
   organizationId      String?
   organization        Organization?        @relation(fields: [organizationId], references: [id], onDelete: SetNull)
-  accounts            Account[]
-  sessions            Session[]
-  passwordResetTokens PasswordResetToken[]
-  createdAt           DateTime             @default(now())
-  updatedAt           DateTime             @updatedAt
+  accounts              Account[]
+  sessions              Session[]
+  passwordResetTokens   PasswordResetToken[]
+  assignedConversations Conversation[]       @relation("AssignedConversations")
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
 
   @@index([status])
   @@index([role, status])
@@ -83,9 +84,11 @@ model Organization {
   conversations       Conversation[]
   messages            Message[]
   wabaAccounts        WhatsAppBusinessAccount[]
-  whatsappConnections WhatsAppConnection[]
-  tenantBilling       TenantBilling?
-  subscriptionHistory SubscriptionHistory[]
+  whatsappConnections  WhatsAppConnection[]
+  tenantBilling        TenantBilling?
+  subscriptionHistory  SubscriptionHistory[]
+  automations          Automation[]
+  automationExecutions AutomationExecution[]
 
   @@index([status])
   @@index([planTier])
@@ -159,6 +162,7 @@ model Conversation {
   id             String   @id @default(cuid())
   contactId      String
   organizationId String?
+  assignedUserId String?
   environment    String   @default("production") // "production" | "sandbox"
   status         String   @default("open") // "open" | "closed"
   lastMessageAt  DateTime @default(now())
@@ -167,8 +171,10 @@ model Conversation {
 
   contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  assignedUser User?         @relation("AssignedConversations", fields: [assignedUserId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, environment, lastMessageAt(sort: Desc)])
+  @@index([organizationId, assignedUserId])
 }
 
 model Template {
@@ -355,5 +361,60 @@ model FeatureGate {
 
   @@index([enabled])
 }
+
+model Automation {
+  id             String    @id @default(cuid())
+  organizationId String
+  name           String
+  description    String?
+  status         String    @default("paused") // "active" | "paused" | "draft"
+  triggerType    String    // "incoming_message" | "keyword" | "new_contact" | "conversation_assigned"
+  triggerConfig  String    @default("{}") // JSON string
+  conditions     String    @default("{\"combinator\":\"all\",\"rules\":[]}") // JSON string
+  actions        String    @default("[]") // JSON string
+  maxRetries     Int       @default(3)
+  runCount       Int       @default(0)
+  lastRunAt      DateTime?
+  createdBy      String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  executions   AutomationExecution[]
+
+  @@index([organizationId, status, triggerType])
+  @@index([organizationId, updatedAt(sort: Desc)])
+}
+
+model AutomationExecution {
+  id                String    @id @default(cuid())
+  automationId      String
+  organizationId    String
+  triggerType       String
+  idempotencyKey    String    @unique
+  eventId           String?
+  contactId         String?
+  conversationId    String?
+  status            String    @default("running") // "running" | "succeeded" | "failed" | "skipped"
+  isTest            Boolean   @default(false)
+  attempts          Int       @default(0)
+  maxAttempts       Int       @default(3)
+  matchedConditions Boolean   @default(true)
+  actionsExecuted   Int       @default(0)
+  actionsSucceeded  Int       @default(0)
+  actionResults     String    @default("[]") // JSON string
+  errorMessage      String?
+  startedAt         DateTime  @default(now())
+  completedAt       DateTime?
+  createdAt         DateTime  @default(now())
+
+  automation   Automation   @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([automationId, createdAt(sort: Desc)])
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@index([organizationId, status])
+}
+
 
 

@@ -49,7 +49,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    if (orgId && contact.organizationId && contact.organizationId !== orgId) {
+    if (!contact.organizationId || contact.organizationId !== orgId) {
       return NextResponse.json(
         { success: false, error: "Access denied to contact in another workspace", messages: [] },
         { status: 403 }
@@ -59,7 +59,7 @@ export async function GET(req: NextRequest) {
     const messages = await prisma.message.findMany({
       where: {
         contactId,
-        ...(orgId ? { organizationId: orgId } : {}),
+        organizationId: orgId,
         environment,
       },
       orderBy: { timestamp: "asc" },
@@ -69,6 +69,7 @@ export async function GET(req: NextRequest) {
     const lastInbound = await prisma.message.findFirst({
       where: {
         contactId,
+        organizationId: orgId,
         direction: "inbound",
         environment,
       },
@@ -193,21 +194,41 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      contact = await prisma.contact.upsert({
+      // Verify ownership BEFORE mutating to prevent cross-tenant contact hijacking
+      const existingByPhone = await prisma.contact.findUnique({
         where: { phoneNumber: norm.digits },
-        update: {
-          organizationId: sessionOrgId,
-          environment,
-        },
-        create: {
-          name: norm.formatted,
-          phoneNumber: norm.digits,
-          waId: norm.digits,
-          status: "active",
-          organizationId: sessionOrgId,
-          environment,
-        },
       });
+      if (
+        existingByPhone &&
+        existingByPhone.organizationId &&
+        existingByPhone.organizationId !== sessionOrgId
+      ) {
+        return NextResponse.json(
+          { success: false, error: "This phone number is already registered to another workspace." },
+          { status: 409 }
+        );
+      }
+
+      if (existingByPhone) {
+        contact = await prisma.contact.update({
+          where: { id: existingByPhone.id },
+          data: {
+            organizationId: sessionOrgId,
+            environment,
+          },
+        });
+      } else {
+        contact = await prisma.contact.create({
+          data: {
+            name: norm.formatted,
+            phoneNumber: norm.digits,
+            waId: norm.digits,
+            status: "active",
+            organizationId: sessionOrgId,
+            environment,
+          },
+        });
+      }
     }
 
     if (!contact) {
@@ -217,7 +238,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (contact.organizationId && contact.organizationId !== sessionOrgId) {
+    if (!contact.organizationId || contact.organizationId !== sessionOrgId) {
       return NextResponse.json(
         { success: false, error: "Access denied to contact in another workspace" },
         { status: 403 }

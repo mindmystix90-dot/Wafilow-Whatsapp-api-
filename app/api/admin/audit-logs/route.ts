@@ -15,8 +15,10 @@ export async function GET(req: NextRequest) {
     const limitParam = searchParams.get("limit");
     const offsetParam = searchParams.get("offset");
 
-    const limit = limitParam ? Math.min(100, Math.max(1, parseInt(limitParam, 10))) : 50;
-    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10)) : 0;
+    const parsedLimit = limitParam ? Number.parseInt(limitParam, 10) : 50;
+    const parsedOffset = offsetParam ? Number.parseInt(offsetParam, 10) : 0;
+    const limit = Number.isFinite(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 50;
+    const offset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
 
     const result = await queryAuditLogs({
       action,

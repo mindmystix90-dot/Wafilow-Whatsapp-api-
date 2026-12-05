@@ -260,6 +260,15 @@ export async function POST(req: NextRequest) {
           select: { id: true },
         });
 
+        // Delete associated WhatsAppConnection records for this organization
+        try {
+          await tx.whatsAppConnection.deleteMany({
+            where: { organizationId: orgId },
+          });
+        } catch {
+          // Ignore if WhatsAppConnection table not present on baseline schema
+        }
+
         // Delete associated WhatsAppBusinessAccount / PhoneNumbers for this organization
         await tx.whatsAppBusinessAccount.deleteMany({
           where: { organizationId: orgId },

@@ -19,6 +19,7 @@ import {
   Wrench,
   Menu,
   X,
+  Database,
 } from "lucide-react";
 
 interface AdminLayoutProps {
@@ -44,6 +45,7 @@ const adminNavGroups: AdminNavGroup[] = [
       { href: "/admin/dashboard", label: "Dashboard", icon: LayoutDashboard },
       { href: "/admin/organizations", label: "Organizations", icon: Building2 },
       { href: "/admin/users", label: "Customers", icon: Users },
+      { href: "/admin/data-management", label: "Customer Data", icon: Database },
     ],
   },
   {

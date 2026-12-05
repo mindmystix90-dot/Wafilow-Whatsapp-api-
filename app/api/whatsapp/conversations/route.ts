@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { validateEnvironment, WhatsAppEnvironment, calculateCustomerWindow } from "@/lib/whatsapp";
 import { requireActiveUserSession, handleAuthError } from "@/lib/admin-auth";
+import { dispatchAutomationEvent } from "@/lib/automation-engine";
+import { isMissingTableOrColumnError } from "@/lib/db-errors";
 
 export const dynamic = "force-dynamic";
 
@@ -120,4 +122,115 @@ export async function GET(req: NextRequest) {
     return handleAuthError(error);
   }
 }
+
+/**
+ * PATCH /api/whatsapp/conversations
+ * Assigns a conversation to a workspace team member (or unassigns when assignedUserId is null)
+ * and dispatches the tenant-scoped `conversation_assigned` automation trigger.
+ */
+export async function PATCH(req: NextRequest) {
+  try {
+    const sessionUser = await requireActiveUserSession();
+    const orgId = sessionUser.organizationId;
+
+    const body = await req.json().catch(() => ({}));
+    const contactId = typeof body.contactId === "string" ? body.contactId.trim() : "";
+    const assignedUserId =
+      body.assignedUserId === null || body.assignedUserId === ""
+        ? null
+        : typeof body.assignedUserId === "string"
+        ? body.assignedUserId.trim()
+        : undefined;
+
+    let environment: WhatsAppEnvironment = "production";
+    try {
+      environment = validateEnvironment(body.environment || "production");
+    } catch {
+      environment = "production";
+    }
+
+    if (!contactId || assignedUserId === undefined) {
+      return NextResponse.json(
+        { success: false, error: "contactId and assignedUserId (string or null) are required." },
+        { status: 400 }
+      );
+    }
+
+    const contact = await prisma.contact.findFirst({
+      where: { id: contactId, organizationId: orgId },
+      select: { id: true },
+    });
+    if (!contact) {
+      return NextResponse.json(
+        { success: false, error: "Contact not found in your workspace." },
+        { status: 404 }
+      );
+    }
+
+    if (assignedUserId) {
+      const assignee = await prisma.user.findFirst({
+        where: { id: assignedUserId, organizationId: orgId, status: "active" },
+        select: { id: true, name: true, email: true },
+      });
+      if (!assignee) {
+        return NextResponse.json(
+          { success: false, error: "Selected assignee does not belong to your workspace." },
+          { status: 400 }
+        );
+      }
+    }
+
+    let conversation = await prisma.conversation.findFirst({
+      where: { contactId: contact.id, organizationId: orgId, environment },
+      select: { id: true, assignedUserId: true },
+    }).catch((err) => {
+      if (isMissingTableOrColumnError(err)) return null;
+      throw err;
+    });
+
+    const previousAssignee = conversation?.assignedUserId ?? null;
+
+    if (conversation) {
+      conversation = await prisma.conversation.update({
+        where: { id: conversation.id },
+        data: { assignedUserId },
+        select: { id: true, assignedUserId: true },
+      });
+    } else {
+      conversation = await prisma.conversation.create({
+        data: {
+          contactId: contact.id,
+          organizationId: orgId,
+          environment,
+          status: "open",
+          assignedUserId,
+        },
+        select: { id: true, assignedUserId: true },
+      });
+    }
+
+    if (assignedUserId && assignedUserId !== previousAssignee) {
+      await dispatchAutomationEvent({
+        organizationId: orgId,
+        environment,
+        triggerType: "conversation_assigned",
+        eventId: `assign:${conversation.id}:${assignedUserId}:${Date.now()}`,
+        contactId: contact.id,
+        conversationId: conversation.id,
+        assignedUserId,
+      }).catch((autoErr) => {
+        console.error("[Conversations PATCH] conversation_assigned automation error:", autoErr);
+      });
+    }
+
+    return NextResponse.json({
+      success: true,
+      conversation,
+      message: assignedUserId ? "Conversation assigned." : "Conversation unassigned.",
+    });
+  } catch (error: unknown) {
+    return handleAuthError(error);
+  }
+}
+
 

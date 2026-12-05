@@ -83,37 +83,50 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Persist contact & message to database for audit and inbox tracking with environment tag
+    // Persist contact & message to database for audit and inbox tracking with strict tenant isolation
     try {
-      const contact = await prisma.contact.upsert({
+      const existingContact = await prisma.contact.findUnique({
         where: { phoneNumber: norm.digits },
-        update: {
-          status: "active",
-          updatedAt: new Date(),
-        },
-        create: {
-          name: `WhatsApp User (${norm.formatted})`,
-          phoneNumber: norm.digits,
-          waId: norm.digits,
-          tags: `${environment === "sandbox" ? "Sandbox Test Ping" : "Test Ping"}`,
-          status: "active",
-          organizationId: config.organizationId,
-          environment,
-        },
+        select: { id: true, organizationId: true },
       });
 
-      await prisma.message.create({
-        data: {
-          contactId: contact.id,
-          organizationId: config.organizationId,
-          environment,
-          wamId: sendResult.messageId,
-          direction: "outbound",
-          content: messageType === "text" && text ? text : `Template: hello_world (${environment.toUpperCase()} Ping)`,
-          type: messageType === "text" ? "text" : "template",
-          status: "sent",
-        },
-      });
+      if (existingContact && existingContact.organizationId && existingContact.organizationId !== orgId) {
+        console.warn("[Test Route] Skipping contact log: phone number belongs to a different organization.");
+      } else {
+        const contact = existingContact
+          ? await prisma.contact.update({
+              where: { id: existingContact.id },
+              data: {
+                status: "active",
+                organizationId: orgId,
+                updatedAt: new Date(),
+              },
+            })
+          : await prisma.contact.create({
+              data: {
+                name: `WhatsApp User (${norm.formatted})`,
+                phoneNumber: norm.digits,
+                waId: norm.digits,
+                tags: `${environment === "sandbox" ? "Sandbox Test Ping" : "Test Ping"}`,
+                status: "active",
+                organizationId: orgId,
+                environment,
+              },
+            });
+
+        await prisma.message.create({
+          data: {
+            contactId: contact.id,
+            organizationId: orgId,
+            environment,
+            wamId: sendResult.messageId,
+            direction: "outbound",
+            content: messageType === "text" && text ? text : `Template: hello_world (${environment.toUpperCase()} Ping)`,
+            type: messageType === "text" ? "text" : "template",
+            status: "sent",
+          },
+        });
+      }
     } catch (dbErr) {
       console.warn("[Test Route] Warning: could not log test message to DB:", dbErr);
     }

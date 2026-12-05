@@ -1,0 +1,1491 @@
+import crypto from "crypto";
+import { prisma } from "@/lib/prisma";
+import {
+  calculateCustomerWindow,
+  sendWhatsAppMessage,
+  SendWhatsAppResult,
+  WhatsAppEnvironment,
+} from "@/lib/whatsapp";
+import { isMissingTableOrColumnError } from "@/lib/db-errors";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type DbClient = any;
+
+export type AutomationTriggerType =
+  | "incoming_message"
+  | "keyword"
+  | "new_contact"
+  | "conversation_assigned";
+
+export type AutomationStatus = "active" | "paused" | "draft";
+
+export type ConditionOperator =
+  | "equals"
+  | "not_equals"
+  | "contains"
+  | "not_contains"
+  | "starts_with"
+  | "has_tag"
+  | "missing_tag";
+
+export interface AutomationConditionRule {
+  field:
+    | "message.content"
+    | "message.type"
+    | "contact.name"
+    | "contact.phoneNumber"
+    | "contact.status"
+    | "contact.tags"
+    | "conversation.status"
+    | "conversation.assignedUserId";
+  operator: ConditionOperator;
+  value: string;
+}
+
+export interface AutomationConditionGroup {
+  combinator: "all" | "any";
+  rules: AutomationConditionRule[];
+}
+
+export type AutomationAction =
+  | {
+      type: "send_whatsapp_text";
+      message: string;
+    }
+  | {
+      type: "assign_conversation";
+      assignedUserId: string | null;
+    }
+  | {
+      type: "add_contact_tag";
+      tag: string;
+    }
+  | {
+      type: "remove_contact_tag";
+      tag: string;
+    }
+  | {
+      type: "update_contact_field";
+      field: "name" | "status";
+      value: string;
+    };
+
+export interface AutomationTriggerConfig {
+  keywords?: string[];
+  matchMode?: "contains" | "exact" | "starts_with";
+  caseSensitive?: boolean;
+  assignedUserId?: string | null;
+}
+
+export interface AutomationActionSpec {
+  thenActions: AutomationAction[];
+  elseActions?: AutomationAction[];
+}
+
+export interface NormalizedAutomation {
+  id: string;
+  organizationId: string;
+  name: string;
+  description: string | null;
+  status: AutomationStatus;
+  triggerType: AutomationTriggerType;
+  triggerConfig: AutomationTriggerConfig;
+  conditions: AutomationConditionGroup;
+  actions: AutomationAction[];
+  elseActions: AutomationAction[];
+  maxRetries: number;
+  runCount: number;
+  lastRunAt: string | null;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutomationTriggerEvent {
+  organizationId: string;
+  environment?: WhatsAppEnvironment;
+  triggerType: AutomationTriggerType;
+  eventId: string;
+  contactId: string;
+  conversationId?: string | null;
+  messageContent?: string;
+  messageType?: string;
+  assignedUserId?: string | null;
+  isTest?: boolean;
+  dryRun?: boolean;
+}
+
+export interface ActionExecutionOutcome {
+  actionType: AutomationAction["type"];
+  branch: "then" | "else";
+  success: boolean;
+  attempts: number;
+  messageId?: string;
+  error?: string;
+  errorType?: string;
+  retryable?: boolean;
+  simulated?: boolean;
+}
+
+export interface AutomationRunSummary {
+  automationId: string;
+  automationName: string;
+  executionId: string | null;
+  idempotencyKey: string;
+  status: "succeeded" | "failed" | "skipped";
+  matchedTrigger: boolean;
+  matchedConditions: boolean;
+  branchExecuted: "then" | "else" | "none";
+  actionsExecuted: number;
+  actionsSucceeded: number;
+  attempts: number;
+  actionResults: ActionExecutionOutcome[];
+  errorMessage: string | null;
+}
+
+export interface AutomationEngineDeps {
+  db?: DbClient;
+  sendMessage?: typeof sendWhatsAppMessage;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => Date;
+  maxMessagesPerContactPerMinute?: number;
+}
+
+const VALID_TRIGGER_TYPES = new Set<AutomationTriggerType>([
+  "incoming_message",
+  "keyword",
+  "new_contact",
+  "conversation_assigned",
+]);
+
+const VALID_STATUSES = new Set<AutomationStatus>(["active", "paused", "draft"]);
+
+const VALID_CONDITION_FIELDS = new Set<AutomationConditionRule["field"]>([
+  "message.content",
+  "message.type",
+  "contact.name",
+  "contact.phoneNumber",
+  "contact.status",
+  "contact.tags",
+  "conversation.status",
+  "conversation.assignedUserId",
+]);
+
+const VALID_OPERATORS = new Set<ConditionOperator>([
+  "equals",
+  "not_equals",
+  "contains",
+  "not_contains",
+  "starts_with",
+  "has_tag",
+  "missing_tag",
+]);
+
+const PERMITTED_CONTACT_UPDATE_FIELDS = new Set(["name", "status"]);
+const PERMITTED_CONTACT_STATUSES = new Set(["active", "archived", "blocked", "opted_out"]);
+
+// Per-process rate limiter for outbound automation replies (prevents spam/loops & protects Meta rate limits)
+const automationSendTimestamps = new Map<string, number[]>();
+
+export function clearAutomationRateLimits() {
+  automationSendTimestamps.clear();
+}
+
+function checkAutomationRateLimit(
+  organizationId: string,
+  contactId: string,
+  nowMs: number,
+  maxPerMinute: number
+): boolean {
+  const key = `${organizationId}:${contactId}`;
+  const cutoff = nowMs - 60_000;
+  const recent = (automationSendTimestamps.get(key) || []).filter((ts) => ts > cutoff);
+  if (recent.length >= maxPerMinute) {
+    automationSendTimestamps.set(key, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  automationSendTimestamps.set(key, recent);
+  return true;
+}
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === "object") return raw as T;
+  if (typeof raw !== "string") return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function validateAutomationAction(action: unknown): AutomationAction {
+  if (!action || typeof action !== "object" || Array.isArray(action)) {
+    throw new Error("Each automation action must be an object.");
+  }
+  const a = action as Record<string, unknown>;
+  switch (a.type) {
+    case "send_whatsapp_text": {
+      const msg = typeof a.message === "string" ? a.message.trim() : "";
+      if (!msg || msg.length > 4096) {
+        throw new Error("WhatsApp reply message must be between 1 and 4096 characters.");
+      }
+      return { type: "send_whatsapp_text", message: msg };
+    }
+    case "assign_conversation": {
+      const assignedUserId =
+        a.assignedUserId === null || a.assignedUserId === ""
+          ? null
+          : typeof a.assignedUserId === "string"
+          ? a.assignedUserId.trim()
+          : null;
+      return { type: "assign_conversation", assignedUserId };
+    }
+    case "add_contact_tag": {
+      const tag = typeof a.tag === "string" ? a.tag.trim().slice(0, 64) : "";
+      if (!tag) throw new Error("Contact tag cannot be empty.");
+      return { type: "add_contact_tag", tag };
+    }
+    case "remove_contact_tag": {
+      const tag = typeof a.tag === "string" ? a.tag.trim().slice(0, 64) : "";
+      if (!tag) throw new Error("Contact tag to remove cannot be empty.");
+      return { type: "remove_contact_tag", tag };
+    }
+    case "update_contact_field": {
+      const field = typeof a.field === "string" ? a.field.trim() : "";
+      if (!PERMITTED_CONTACT_UPDATE_FIELDS.has(field)) {
+        throw new Error(`Updating contact field "${field}" is not permitted. Allowed fields: name, status.`);
+      }
+      const value = typeof a.value === "string" ? a.value.trim().slice(0, 120) : "";
+      if (!value) throw new Error("Contact field update value cannot be empty.");
+      if (field === "status" && !PERMITTED_CONTACT_STATUSES.has(value.toLowerCase())) {
+        throw new Error("Contact status must be one of: active, archived, blocked, opted_out.");
+      }
+      return {
+        type: "update_contact_field",
+        field: field as "name" | "status",
+        value: field === "status" ? value.toLowerCase() : value,
+      };
+    }
+    default:
+      throw new Error(`Unsupported automation action type: "${String(a.type)}".`);
+  }
+}
+
+export function validateAutomationInput(input: {
+  name?: unknown;
+  description?: unknown;
+  status?: unknown;
+  triggerType?: unknown;
+  triggerConfig?: unknown;
+  conditions?: unknown;
+  actions?: unknown;
+  elseActions?: unknown;
+  maxRetries?: unknown;
+}) {
+  const name = typeof input.name === "string" ? input.name.trim().slice(0, 120) : "";
+  if (!name) {
+    throw new Error("Automation workflow name is required.");
+  }
+
+  const description =
+    typeof input.description === "string" && input.description.trim()
+      ? input.description.trim().slice(0, 400)
+      : null;
+
+  const status: AutomationStatus =
+    typeof input.status === "string" && VALID_STATUSES.has(input.status as AutomationStatus)
+      ? (input.status as AutomationStatus)
+      : "paused";
+
+  if (
+    typeof input.triggerType !== "string" ||
+    !VALID_TRIGGER_TYPES.has(input.triggerType as AutomationTriggerType)
+  ) {
+    throw new Error(
+      "Invalid triggerType. Supported triggers: incoming_message, keyword, new_contact, conversation_assigned."
+    );
+  }
+  const triggerType = input.triggerType as AutomationTriggerType;
+
+  const rawTriggerConfig =
+    input.triggerConfig && typeof input.triggerConfig === "object" && !Array.isArray(input.triggerConfig)
+      ? (input.triggerConfig as Record<string, unknown>)
+      : {};
+
+  const triggerConfig: AutomationTriggerConfig = {};
+  if (triggerType === "keyword") {
+    const rawKeywords = Array.isArray(rawTriggerConfig.keywords)
+      ? rawTriggerConfig.keywords
+      : typeof rawTriggerConfig.keywords === "string"
+      ? rawTriggerConfig.keywords.split(",")
+      : [];
+    const keywords = rawKeywords
+      .map((k) => String(k).trim())
+      .filter(Boolean)
+      .slice(0, 25);
+    if (keywords.length === 0) {
+      throw new Error("Keyword trigger requires at least one keyword.");
+    }
+    triggerConfig.keywords = keywords;
+    triggerConfig.matchMode =
+      rawTriggerConfig.matchMode === "exact" || rawTriggerConfig.matchMode === "starts_with"
+        ? rawTriggerConfig.matchMode
+        : "contains";
+    triggerConfig.caseSensitive = rawTriggerConfig.caseSensitive === true;
+  } else if (triggerType === "conversation_assigned") {
+    triggerConfig.assignedUserId =
+      typeof rawTriggerConfig.assignedUserId === "string" && rawTriggerConfig.assignedUserId.trim()
+        ? rawTriggerConfig.assignedUserId.trim()
+        : null;
+  }
+
+  // Validate condition rules
+  const rawCond =
+    input.conditions && typeof input.conditions === "object" && !Array.isArray(input.conditions)
+      ? (input.conditions as Record<string, unknown>)
+      : { combinator: "all", rules: [] };
+  const combinator = rawCond.combinator === "any" ? "any" : "all";
+  const rawRules = Array.isArray(rawCond.rules) ? rawCond.rules : [];
+  const rules: AutomationConditionRule[] = rawRules.slice(0, 20).map((rule) => {
+    if (!rule || typeof rule !== "object") {
+      throw new Error("Invalid condition rule.");
+    }
+    const r = rule as Record<string, unknown>;
+    if (!VALID_CONDITION_FIELDS.has(r.field as AutomationConditionRule["field"])) {
+      throw new Error(`Unsupported condition field "${String(r.field)}".`);
+    }
+    if (!VALID_OPERATORS.has(r.operator as ConditionOperator)) {
+      throw new Error(`Unsupported condition operator "${String(r.operator)}".`);
+    }
+    return {
+      field: r.field as AutomationConditionRule["field"],
+      operator: r.operator as ConditionOperator,
+      value: typeof r.value === "string" ? r.value.trim().slice(0, 200) : String(r.value ?? ""),
+    };
+  });
+
+  if (!Array.isArray(input.actions) || input.actions.length === 0) {
+    throw new Error("At least one action is required for an automation workflow.");
+  }
+  const thenActions = input.actions.slice(0, 15).map(validateAutomationAction);
+  const elseActions = Array.isArray(input.elseActions)
+    ? input.elseActions.slice(0, 15).map(validateAutomationAction)
+    : [];
+
+  const parsedRetries =
+    typeof input.maxRetries === "number" && Number.isFinite(input.maxRetries)
+      ? Math.floor(input.maxRetries)
+      : 3;
+  const maxRetries = Math.min(5, Math.max(1, parsedRetries));
+
+  return {
+    name,
+    description,
+    status,
+    triggerType,
+    triggerConfig,
+    conditions: { combinator, rules } as AutomationConditionGroup,
+    actions: thenActions,
+    elseActions,
+    maxRetries,
+  };
+}
+
+export function serializeActionsPayload(actions: AutomationAction[], elseActions: AutomationAction[]): string {
+  return JSON.stringify({
+    thenActions: actions,
+    elseActions,
+  } satisfies AutomationActionSpec);
+}
+
+export function deserializeActionsPayload(raw: unknown): AutomationActionSpec {
+  const parsed = parseJsonSafe<unknown>(raw, []);
+  if (Array.isArray(parsed)) {
+    return { thenActions: parsed as AutomationAction[], elseActions: [] };
+  }
+  if (parsed && typeof parsed === "object") {
+    const obj = parsed as Record<string, unknown>;
+    return {
+      thenActions: Array.isArray(obj.thenActions) ? (obj.thenActions as AutomationAction[]) : [],
+      elseActions: Array.isArray(obj.elseActions) ? (obj.elseActions as AutomationAction[]) : [],
+    };
+  }
+  return { thenActions: [], elseActions: [] };
+}
+
+export function normalizeAutomationRow(row: Record<string, unknown>): NormalizedAutomation {
+  const actionSpec = deserializeActionsPayload(row.actions);
+  const parsedConditions = parseJsonSafe<AutomationConditionGroup>(row.conditions, {
+    combinator: "all",
+    rules: [],
+  });
+  return {
+    id: String(row.id),
+    organizationId: String(row.organizationId),
+    name: String(row.name || "Untitled Automation"),
+    description: (row.description as string | null) ?? null,
+    status: (row.status as AutomationStatus) || "paused",
+    triggerType: (row.triggerType as AutomationTriggerType) || "incoming_message",
+    triggerConfig: parseJsonSafe<AutomationTriggerConfig>(row.triggerConfig, {}),
+    conditions: {
+      combinator: parsedConditions?.combinator === "any" ? "any" : "all",
+      rules: Array.isArray(parsedConditions?.rules) ? parsedConditions.rules : [],
+    },
+    actions: actionSpec.thenActions,
+    elseActions: actionSpec.elseActions || [],
+    maxRetries: Number(row.maxRetries ?? 3),
+    runCount: Number(row.runCount ?? 0),
+    lastRunAt: row.lastRunAt ? new Date(row.lastRunAt as string | Date).toISOString() : null,
+    createdBy: (row.createdBy as string | null) ?? null,
+    createdAt: row.createdAt ? new Date(row.createdAt as string | Date).toISOString() : new Date().toISOString(),
+    updatedAt: row.updatedAt ? new Date(row.updatedAt as string | Date).toISOString() : new Date().toISOString(),
+  };
+}
+
+export function matchesTrigger(
+  automation: NormalizedAutomation,
+  event: AutomationTriggerEvent
+): boolean {
+  if (automation.triggerType === "incoming_message") {
+    return event.triggerType === "incoming_message";
+  }
+
+  if (automation.triggerType === "new_contact") {
+    return event.triggerType === "new_contact";
+  }
+
+  if (automation.triggerType === "conversation_assigned") {
+    if (event.triggerType !== "conversation_assigned") return false;
+    if (automation.triggerConfig.assignedUserId) {
+      return event.assignedUserId === automation.triggerConfig.assignedUserId;
+    }
+    return true;
+  }
+
+  if (automation.triggerType === "keyword") {
+    if (event.triggerType !== "incoming_message" && event.triggerType !== "keyword") {
+      return false;
+    }
+    const keywords = automation.triggerConfig.keywords || [];
+    if (keywords.length === 0) return false;
+    const rawContent = (event.messageContent || "").trim();
+    if (!rawContent) return false;
+
+    const caseSensitive = automation.triggerConfig.caseSensitive === true;
+    const matchMode = automation.triggerConfig.matchMode || "contains";
+    const haystack = caseSensitive ? rawContent : rawContent.toLowerCase();
+
+    return keywords.some((kw) => {
+      const needle = caseSensitive ? kw.trim() : kw.trim().toLowerCase();
+      if (!needle) return false;
+      if (matchMode === "exact") return haystack === needle;
+      if (matchMode === "starts_with") return haystack.startsWith(needle);
+      return haystack.includes(needle);
+    });
+  }
+
+  return false;
+}
+
+export function parseTags(tagsStr: string | null | undefined): string[] {
+  if (!tagsStr) return [];
+  return tagsStr
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+export function evaluateConditions(
+  group: AutomationConditionGroup,
+  context: {
+    messageContent?: string;
+    messageType?: string;
+    contact: {
+      name?: string | null;
+      phoneNumber?: string | null;
+      status?: string | null;
+      tags?: string | null;
+    };
+    conversation?: {
+      status?: string | null;
+      assignedUserId?: string | null;
+    } | null;
+  }
+): boolean {
+  if (!group?.rules || group.rules.length === 0) return true;
+
+  const evalRule = (rule: AutomationConditionRule): boolean => {
+    const expected = (rule.value || "").trim().toLowerCase();
+    const tags = parseTags(context.contact.tags).map((t) => t.toLowerCase());
+
+    let actual = "";
+    switch (rule.field) {
+      case "message.content":
+        actual = (context.messageContent || "").trim().toLowerCase();
+        break;
+      case "message.type":
+        actual = (context.messageType || "text").trim().toLowerCase();
+        break;
+      case "contact.name":
+        actual = (context.contact.name || "").trim().toLowerCase();
+        break;
+      case "contact.phoneNumber":
+        actual = (context.contact.phoneNumber || "").trim().toLowerCase();
+        break;
+      case "contact.status":
+        actual = (context.contact.status || "active").trim().toLowerCase();
+        break;
+      case "contact.tags":
+        actual = tags.join(",");
+        break;
+      case "conversation.status":
+        actual = (context.conversation?.status || "open").trim().toLowerCase();
+        break;
+      case "conversation.assignedUserId":
+        actual = (context.conversation?.assignedUserId || "").trim().toLowerCase();
+        break;
+    }
+
+    switch (rule.operator) {
+      case "equals":
+        return actual === expected;
+      case "not_equals":
+        return actual !== expected;
+      case "contains":
+        return actual.includes(expected);
+      case "not_contains":
+        return !actual.includes(expected);
+      case "starts_with":
+        return actual.startsWith(expected);
+      case "has_tag":
+        return tags.includes(expected);
+      case "missing_tag":
+        return !tags.includes(expected);
+      default:
+        return false;
+    }
+  };
+
+  if (group.combinator === "any") {
+    return group.rules.some(evalRule);
+  }
+  return group.rules.every(evalRule);
+}
+
+function interpolateTemplate(
+  template: string,
+  context: {
+    contactName: string;
+    contactPhone: string;
+    messageContent: string;
+  }
+): string {
+  return template
+    .replace(/\{\{\s*contact\.name\s*\}\}/gi, context.contactName)
+    .replace(/\{\{\s*contact\.phone\s*\}\}/gi, context.contactPhone)
+    .replace(/\{\{\s*message\.content\s*\}\}/gi, context.messageContent);
+}
+
+function isRetryableWhatsAppResult(res: SendWhatsAppResult): boolean {
+  if (res.success) return false;
+  // Never retry policy/business/auth/window/quota errors
+  if (
+    res.errorType === "window_closed" ||
+    res.errorType === "quota_exceeded" ||
+    res.errorType === "suspended" ||
+    res.errorType === "trial_expired" ||
+    res.errorType === "token_expired" ||
+    res.errorType === "permission" ||
+    res.errorType === "phone_registration_required" ||
+    res.errorType === "undeliverable" ||
+    res.errorType === "sandbox_recipient"
+  ) {
+    return false;
+  }
+  if (res.status === 429 || (typeof res.status === "number" && res.status >= 500)) {
+    return true;
+  }
+  if (res.errorCode === 4 || res.errorCode === 17 || res.errorCode === 80007 || res.errorCode === 130429) {
+    return true;
+  }
+  if (res.error && res.error.toLowerCase().includes("network error")) {
+    return true;
+  }
+  return false;
+}
+
+export function buildExecutionIdempotencyKey(
+  organizationId: string,
+  automationId: string,
+  triggerType: string,
+  eventId: string,
+  isTest = false
+): string {
+  if (isTest) {
+    return `test:${organizationId}:${automationId}:${eventId}:${crypto.randomBytes(4).toString("hex")}`;
+  }
+  return `evt:${organizationId}:${automationId}:${triggerType}:${eventId}`;
+}
+
+async function executeSingleActionWithRetry(
+  action: AutomationAction,
+  branch: "then" | "else",
+  ctx: {
+    organizationId: string;
+    environment: WhatsAppEnvironment;
+    contact: {
+      id: string;
+      name: string;
+      phoneNumber: string;
+      status: string;
+      tags: string | null;
+    };
+    conversationId: string | null;
+    messageContent: string;
+    maxRetries: number;
+    dryRun: boolean;
+  },
+  deps: Required<AutomationEngineDeps>
+): Promise<ActionExecutionOutcome> {
+  const { db, sendMessage, sleep, now, maxMessagesPerContactPerMinute } = deps;
+
+  if (ctx.dryRun) {
+    return {
+      actionType: action.type,
+      branch,
+      success: true,
+      attempts: 1,
+      simulated: true,
+    };
+  }
+
+  let attempts = 0;
+  let lastError = "Action execution failed";
+  let lastErrorType: string | undefined;
+
+  while (attempts < ctx.maxRetries) {
+    attempts += 1;
+    try {
+      if (action.type === "send_whatsapp_text") {
+        // 1. Check 24-hour WhatsApp customer service window strictly from latest inbound message
+        const lastInbound = await db.message.findFirst({
+          where: {
+            contactId: ctx.contact.id,
+            organizationId: ctx.organizationId,
+            direction: "inbound",
+            environment: ctx.environment,
+          },
+          orderBy: { timestamp: "desc" },
+          select: { timestamp: true },
+        });
+
+        const windowStatus = calculateCustomerWindow(lastInbound?.timestamp);
+        if (!windowStatus.isOpen) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error:
+              "24-hour WhatsApp customer service window is closed. Automated free-form text replies are paused until the customer replies again.",
+            errorType: "window_closed",
+            retryable: false,
+          };
+        }
+
+        // 2. Per-contact rate limit protection against loops / Meta rate-limit violations
+        if (
+          !checkAutomationRateLimit(
+            ctx.organizationId,
+            ctx.contact.id,
+            now().getTime(),
+            maxMessagesPerContactPerMinute
+          )
+        ) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: "Rate limit exceeded for automated replies to this contact.",
+            errorType: "rate_limited",
+            retryable: false,
+          };
+        }
+
+        const renderedBody = interpolateTemplate(action.message, {
+          contactName: ctx.contact.name || `+${ctx.contact.phoneNumber}`,
+          contactPhone: ctx.contact.phoneNumber,
+          messageContent: ctx.messageContent,
+        });
+
+        const sendRes = await sendMessage({
+          to: ctx.contact.phoneNumber,
+          type: "text",
+          text: renderedBody,
+          organizationId: ctx.organizationId,
+          environment: ctx.environment,
+        });
+
+        if (sendRes.success) {
+          // Persist outbound message in the tenant's inbox
+          await db.message.create({
+            data: {
+              contactId: ctx.contact.id,
+              organizationId: ctx.organizationId,
+              environment: ctx.environment,
+              wamId: sendRes.messageId || undefined,
+              direction: "outbound",
+              content: renderedBody,
+              type: "text",
+              status: "sent",
+            },
+          });
+
+          if (ctx.conversationId && db?.conversation?.update) {
+            await db.conversation
+              .update({
+                where: { id: ctx.conversationId },
+                data: { lastMessageAt: now() },
+              })
+              .catch(() => {});
+          }
+
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            messageId: sendRes.messageId,
+          };
+        }
+
+        lastError = sendRes.error || "WhatsApp message dispatch failed.";
+        lastErrorType = sendRes.errorType;
+
+        if (!isRetryableWhatsAppResult(sendRes) || attempts >= ctx.maxRetries) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: lastError,
+            errorType: lastErrorType,
+            retryable: isRetryableWhatsAppResult(sendRes),
+          };
+        }
+
+        await sleep(Math.min(1000 * attempts, 3000));
+        continue;
+      }
+
+      if (action.type === "add_contact_tag") {
+        const currentTags = parseTags(ctx.contact.tags);
+        const exists = currentTags.some((t) => t.toLowerCase() === action.tag.toLowerCase());
+        if (!exists) {
+          const updatedTags = [...currentTags, action.tag].join(", ");
+          await db.contact.update({
+            where: { id: ctx.contact.id },
+            data: { tags: updatedTags, updatedAt: now() },
+          });
+          ctx.contact.tags = updatedTags;
+        }
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "remove_contact_tag") {
+        const currentTags = parseTags(ctx.contact.tags);
+        const filtered = currentTags.filter((t) => t.toLowerCase() !== action.tag.toLowerCase());
+        const updatedTags = filtered.length > 0 ? filtered.join(", ") : null;
+        await db.contact.update({
+          where: { id: ctx.contact.id },
+          data: { tags: updatedTags, updatedAt: now() },
+        });
+        ctx.contact.tags = updatedTags;
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "update_contact_field") {
+        if (!PERMITTED_CONTACT_UPDATE_FIELDS.has(action.field)) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: `Field "${action.field}" is not permitted for automation updates.`,
+            retryable: false,
+          };
+        }
+        await db.contact.update({
+          where: { id: ctx.contact.id },
+          data: { [action.field]: action.value, updatedAt: now() },
+        });
+        if (action.field === "name") ctx.contact.name = action.value;
+        if (action.field === "status") ctx.contact.status = action.value;
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "assign_conversation") {
+        // Verify target assignee belongs to the SAME organization (strict tenant isolation)
+        if (action.assignedUserId) {
+          const assignee = await db.user.findFirst({
+            where: {
+              id: action.assignedUserId,
+              organizationId: ctx.organizationId,
+              status: "active",
+            },
+            select: { id: true },
+          });
+          if (!assignee) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: "Assignee does not belong to this organization or is inactive.",
+              retryable: false,
+            };
+          }
+        }
+
+        let targetConversationId = ctx.conversationId;
+        if (!targetConversationId) {
+          const existingConv = await db.conversation.findFirst({
+            where: {
+              contactId: ctx.contact.id,
+              organizationId: ctx.organizationId,
+              environment: ctx.environment,
+            },
+            select: { id: true },
+          });
+          if (existingConv) {
+            targetConversationId = existingConv.id;
+          } else {
+            const createdConv = await db.conversation.create({
+              data: {
+                contactId: ctx.contact.id,
+                organizationId: ctx.organizationId,
+                environment: ctx.environment,
+                status: "open",
+                assignedUserId: action.assignedUserId,
+                lastMessageAt: now(),
+              },
+              select: { id: true },
+            });
+            targetConversationId = createdConv.id;
+            return { actionType: action.type, branch, success: true, attempts };
+          }
+        }
+
+        await db.conversation.update({
+          where: { id: targetConversationId },
+          data: { assignedUserId: action.assignedUserId },
+        });
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      return {
+        actionType: (action as { type: AutomationAction["type"] }).type,
+        branch,
+        success: false,
+        attempts,
+        error: "Unsupported automation action.",
+        retryable: false,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : "Unexpected automation action error";
+      if (isMissingTableOrColumnError(err) || attempts >= ctx.maxRetries) {
+        return {
+          actionType: action.type,
+          branch,
+          success: false,
+          attempts,
+          error: lastError,
+          retryable: false,
+        };
+      }
+      await sleep(Math.min(500 * attempts, 2000));
+    }
+  }
+
+  return {
+    actionType: action.type,
+    branch,
+    success: false,
+    attempts,
+    error: lastError,
+    errorType: lastErrorType,
+  };
+}
+
+/**
+ * Executes a single automation workflow with strict tenant ownership verification,
+ * idempotency deduplication, condition/branch evaluation, bounded retries, and
+ * truthful execution status persistence (never marked succeeded unless all executed actions succeed).
+ */
+export async function executeAutomationWorkflow(
+  automation: NormalizedAutomation,
+  event: AutomationTriggerEvent,
+  customDeps: AutomationEngineDeps = {}
+): Promise<AutomationRunSummary> {
+  const deps: Required<AutomationEngineDeps> = {
+    db: customDeps.db || prisma,
+    sendMessage: customDeps.sendMessage || sendWhatsAppMessage,
+    sleep: customDeps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms))),
+    now: customDeps.now || (() => new Date()),
+    maxMessagesPerContactPerMinute: customDeps.maxMessagesPerContactPerMinute ?? 6,
+  };
+
+  const { db } = deps;
+  const environment: WhatsAppEnvironment = event.environment || "production";
+  const idempotencyKey = buildExecutionIdempotencyKey(
+    event.organizationId,
+    automation.id,
+    event.triggerType,
+    event.eventId,
+    Boolean(event.isTest)
+  );
+
+  // Enforce strict tenant isolation
+  if (automation.organizationId !== event.organizationId) {
+    return {
+      automationId: automation.id,
+      automationName: automation.name,
+      executionId: null,
+      idempotencyKey,
+      status: "skipped",
+      matchedTrigger: false,
+      matchedConditions: false,
+      branchExecuted: "none",
+      actionsExecuted: 0,
+      actionsSucceeded: 0,
+      attempts: 0,
+      actionResults: [],
+      errorMessage: "Tenant isolation violation prevented.",
+    };
+  }
+
+  // Live events only run ACTIVE automations (test mode may test paused/draft workflows)
+  if (!event.isTest && automation.status !== "active") {
+    return {
+      automationId: automation.id,
+      automationName: automation.name,
+      executionId: null,
+      idempotencyKey,
+      status: "skipped",
+      matchedTrigger: false,
+      matchedConditions: false,
+      branchExecuted: "none",
+      actionsExecuted: 0,
+      actionsSucceeded: 0,
+      attempts: 0,
+      actionResults: [],
+      errorMessage: "Automation is paused.",
+    };
+  }
+
+  if (!event.isTest && !matchesTrigger(automation, event)) {
+    return {
+      automationId: automation.id,
+      automationName: automation.name,
+      executionId: null,
+      idempotencyKey,
+      status: "skipped",
+      matchedTrigger: false,
+      matchedConditions: false,
+      branchExecuted: "none",
+      actionsExecuted: 0,
+      actionsSucceeded: 0,
+      attempts: 0,
+      actionResults: [],
+      errorMessage: null,
+    };
+  }
+
+  // Idempotency guard: prevent duplicate execution for the same event/webhook ID
+  if (!event.isTest && db?.automationExecution?.findUnique) {
+    const duplicate = await db.automationExecution
+      .findUnique({ where: { idempotencyKey }, select: { id: true } })
+      .catch(() => null);
+    if (duplicate) {
+      return {
+        automationId: automation.id,
+        automationName: automation.name,
+        executionId: duplicate.id,
+        idempotencyKey,
+        status: "skipped",
+        matchedTrigger: true,
+        matchedConditions: false,
+        branchExecuted: "none",
+        actionsExecuted: 0,
+        actionsSucceeded: 0,
+        attempts: 0,
+        actionResults: [],
+        errorMessage: "Duplicate event skipped by idempotency guard.",
+      };
+    }
+  }
+
+  // Load contact strictly scoped to this organization
+  const contact = await db.contact.findFirst({
+    where: { id: event.contactId, organizationId: event.organizationId },
+    select: {
+      id: true,
+      name: true,
+      phoneNumber: true,
+      status: true,
+      tags: true,
+      organizationId: true,
+    },
+  });
+
+  if (!contact) {
+    return {
+      automationId: automation.id,
+      automationName: automation.name,
+      executionId: null,
+      idempotencyKey,
+      status: "failed",
+      matchedTrigger: true,
+      matchedConditions: false,
+      branchExecuted: "none",
+      actionsExecuted: 0,
+      actionsSucceeded: 0,
+      attempts: 1,
+      actionResults: [],
+      errorMessage: "Contact not found in this organization.",
+    };
+  }
+
+  const conversation = event.conversationId
+    ? await db.conversation
+        .findFirst({
+          where: { id: event.conversationId, organizationId: event.organizationId },
+          select: { id: true, status: true, assignedUserId: true },
+        })
+        .catch(() => null)
+    : await db.conversation
+        .findFirst({
+          where: { contactId: contact.id, organizationId: event.organizationId, environment },
+          select: { id: true, status: true, assignedUserId: true },
+        })
+        .catch(() => null);
+
+  // Claim execution record atomically (unique idempotencyKey prevents race conditions)
+  let executionId: string | null = null;
+  if (db?.automationExecution?.create) {
+    try {
+      const created = await db.automationExecution.create({
+        data: {
+          automationId: automation.id,
+          organizationId: event.organizationId,
+          triggerType: event.triggerType,
+          idempotencyKey,
+          eventId: event.eventId,
+          contactId: contact.id,
+          conversationId: conversation?.id || null,
+          status: "running",
+          isTest: Boolean(event.isTest),
+          attempts: 0,
+          maxAttempts: automation.maxRetries,
+          startedAt: deps.now(),
+        },
+        select: { id: true },
+      });
+      executionId = created.id;
+    } catch (createErr: unknown) {
+      const code = (createErr as { code?: string })?.code;
+      if (code === "P2002") {
+        return {
+          automationId: automation.id,
+          automationName: automation.name,
+          executionId: null,
+          idempotencyKey,
+          status: "skipped",
+          matchedTrigger: true,
+          matchedConditions: false,
+          branchExecuted: "none",
+          actionsExecuted: 0,
+          actionsSucceeded: 0,
+          attempts: 0,
+          actionResults: [],
+          errorMessage: "Duplicate concurrent event skipped.",
+        };
+      }
+      if (!isMissingTableOrColumnError(createErr)) {
+        throw createErr;
+      }
+    }
+  }
+
+  const matchedConditions = evaluateConditions(automation.conditions, {
+    messageContent: event.messageContent,
+    messageType: event.messageType,
+    contact,
+    conversation: conversation
+      ? {
+          status: conversation.status,
+          assignedUserId:
+            event.assignedUserId !== undefined ? event.assignedUserId : conversation.assignedUserId,
+        }
+      : { status: "open", assignedUserId: event.assignedUserId ?? null },
+  });
+
+  const branchExecuted: "then" | "else" | "none" = matchedConditions
+    ? "then"
+    : automation.elseActions.length > 0
+    ? "else"
+    : "none";
+
+  const actionsToRun =
+    branchExecuted === "then"
+      ? automation.actions
+      : branchExecuted === "else"
+      ? automation.elseActions
+      : [];
+
+  const actionResults: ActionExecutionOutcome[] = [];
+  let totalAttempts = 0;
+
+  for (const action of actionsToRun) {
+    const outcome = await executeSingleActionWithRetry(
+      action,
+      branchExecuted === "else" ? "else" : "then",
+      {
+        organizationId: event.organizationId,
+        environment,
+        contact,
+        conversationId: conversation?.id || null,
+        messageContent: event.messageContent || "",
+        maxRetries: automation.maxRetries,
+        dryRun: Boolean(event.dryRun),
+      },
+      deps
+    );
+    actionResults.push(outcome);
+    totalAttempts += outcome.attempts;
+  }
+
+  const actionsExecuted = actionResults.length;
+  const actionsSucceeded = actionResults.filter((r) => r.success).length;
+  const failedOutcomes = actionResults.filter((r) => !r.success);
+
+  // Truthful status: an automation MUST NOT be marked succeeded unless all executed actions succeeded
+  const finalStatus: "succeeded" | "failed" | "skipped" =
+    actionsExecuted === 0
+      ? "skipped"
+      : failedOutcomes.length === 0
+      ? "succeeded"
+      : "failed";
+
+  const errorMessage =
+    failedOutcomes.length > 0
+      ? failedOutcomes.map((f) => `${f.actionType}: ${f.error || "failed"}`).join(" | ")
+      : null;
+
+  const completedAt = deps.now();
+
+  if (executionId && db?.automationExecution?.update) {
+    await db.automationExecution
+      .update({
+        where: { id: executionId },
+        data: {
+          status: finalStatus,
+          attempts: totalAttempts,
+          matchedConditions,
+          actionsExecuted,
+          actionsSucceeded,
+          actionResults: JSON.stringify(actionResults),
+          errorMessage,
+          completedAt,
+        },
+      })
+      .catch(() => {});
+  }
+
+  if (!event.isTest && actionsExecuted > 0 && db?.automation?.update) {
+    await db.automation
+      .update({
+        where: { id: automation.id },
+        data: {
+          runCount: { increment: 1 },
+          lastRunAt: completedAt,
+        },
+      })
+      .catch(() => {});
+  }
+
+  return {
+    automationId: automation.id,
+    automationName: automation.name,
+    executionId,
+    idempotencyKey,
+    status: finalStatus,
+    matchedTrigger: true,
+    matchedConditions,
+    branchExecuted,
+    actionsExecuted,
+    actionsSucceeded,
+    attempts: totalAttempts,
+    actionResults,
+    errorMessage,
+  };
+}
+
+/**
+ * Dispatches an event to all active automations owned by the target organization.
+ * Strictly tenant-scoped; degrades safely if the Automation table has not yet been migrated.
+ */
+export async function dispatchAutomationEvent(
+  event: AutomationTriggerEvent,
+  customDeps: AutomationEngineDeps = {}
+): Promise<AutomationRunSummary[]> {
+  const db = customDeps.db || prisma;
+  if (!db?.automation?.findMany) return [];
+
+  const candidateTriggerTypes: AutomationTriggerType[] =
+    event.triggerType === "incoming_message"
+      ? ["incoming_message", "keyword"]
+      : [event.triggerType];
+
+  let rows: Array<Record<string, unknown>> = [];
+  try {
+    rows = await db.automation.findMany({
+      where: {
+        organizationId: event.organizationId,
+        status: "active",
+        triggerType: { in: candidateTriggerTypes },
+      },
+      orderBy: { createdAt: "asc" },
+    });
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) {
+      return [];
+    }
+    console.error("[AutomationEngine] Failed loading active automations:", err);
+    return [];
+  }
+
+  const results: AutomationRunSummary[] = [];
+  for (const row of rows) {
+    const normalized = normalizeAutomationRow(row);
+    if (!matchesTrigger(normalized, event)) continue;
+    try {
+      const summary = await executeAutomationWorkflow(normalized, event, customDeps);
+      results.push(summary);
+    } catch (runErr) {
+      console.error(`[AutomationEngine] Error executing workflow ${normalized.id}:`, runErr);
+    }
+  }
+
+  return results;
+}
+
+// ==========================================
+// CRUD & WORKFLOW MANAGEMENT HELPERS
+// ==========================================
+
+export async function listOrganizationAutomations(organizationId: string, db: DbClient = prisma) {
+  try {
+    const rows = await db.automation.findMany({
+      where: { organizationId },
+      orderBy: { updatedAt: "desc" },
+    });
+    return {
+      automations: rows.map((r: Record<string, unknown>) => normalizeAutomationRow(r)),
+      schemaReady: true,
+    };
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) {
+      return { automations: [], schemaReady: false };
+    }
+    throw err;
+  }
+}
+
+export async function createOrganizationAutomation(
+  organizationId: string,
+  userEmail: string,
+  rawInput: Record<string, unknown>,
+  db: DbClient = prisma
+) {
+  const validated = validateAutomationInput(rawInput);
+  const created = await db.automation.create({
+    data: {
+      organizationId,
+      name: validated.name,
+      description: validated.description,
+      status: validated.status,
+      triggerType: validated.triggerType,
+      triggerConfig: JSON.stringify(validated.triggerConfig),
+      conditions: JSON.stringify(validated.conditions),
+      actions: serializeActionsPayload(validated.actions, validated.elseActions),
+      maxRetries: validated.maxRetries,
+      createdBy: userEmail,
+    },
+  });
+  return normalizeAutomationRow(created);
+}
+
+export async function updateOrganizationAutomation(
+  organizationId: string,
+  automationId: string,
+  rawInput: Record<string, unknown>,
+  db: DbClient = prisma
+) {
+  const existing = await db.automation.findFirst({
+    where: { id: automationId, organizationId },
+  });
+  if (!existing) {
+    throw new Error("Automation workflow not found.");
+  }
+
+  const normalizedExisting = normalizeAutomationRow(existing);
+
+  // Support fast status-only toggle (activate / pause) without re-sending entire payload
+  if (
+    Object.keys(rawInput).length === 1 &&
+    typeof rawInput.status === "string" &&
+    VALID_STATUSES.has(rawInput.status as AutomationStatus)
+  ) {
+    const updated = await db.automation.update({
+      where: { id: automationId },
+      data: { status: rawInput.status },
+    });
+    return normalizeAutomationRow(updated);
+  }
+
+  const merged = validateAutomationInput({
+    name: rawInput.name !== undefined ? rawInput.name : normalizedExisting.name,
+    description:
+      rawInput.description !== undefined ? rawInput.description : normalizedExisting.description,
+    status: rawInput.status !== undefined ? rawInput.status : normalizedExisting.status,
+    triggerType:
+      rawInput.triggerType !== undefined ? rawInput.triggerType : normalizedExisting.triggerType,
+    triggerConfig:
+      rawInput.triggerConfig !== undefined ? rawInput.triggerConfig : normalizedExisting.triggerConfig,
+    conditions:
+      rawInput.conditions !== undefined ? rawInput.conditions : normalizedExisting.conditions,
+    actions: rawInput.actions !== undefined ? rawInput.actions : normalizedExisting.actions,
+    elseActions:
+      rawInput.elseActions !== undefined ? rawInput.elseActions : normalizedExisting.elseActions,
+    maxRetries:
+      rawInput.maxRetries !== undefined ? rawInput.maxRetries : normalizedExisting.maxRetries,
+  });
+
+  const updated = await db.automation.update({
+    where: { id: automationId },
+    data: {
+      name: merged.name,
+      description: merged.description,
+      status: merged.status,
+      triggerType: merged.triggerType,
+      triggerConfig: JSON.stringify(merged.triggerConfig),
+      conditions: JSON.stringify(merged.conditions),
+      actions: serializeActionsPayload(merged.actions, merged.elseActions),
+      maxRetries: merged.maxRetries,
+    },
+  });
+
+  return normalizeAutomationRow(updated);
+}
+
+export async function duplicateOrganizationAutomation(
+  organizationId: string,
+  automationId: string,
+  userEmail: string,
+  db: DbClient = prisma
+) {
+  const existing = await db.automation.findFirst({
+    where: { id: automationId, organizationId },
+  });
+  if (!existing) {
+    throw new Error("Automation workflow not found.");
+  }
+
+  const copy = await db.automation.create({
+    data: {
+      organizationId,
+      name: `${existing.name} (Copy)`.slice(0, 120),
+      description: existing.description,
+      status: "paused", // Duplicates always start paused for safety
+      triggerType: existing.triggerType,
+      triggerConfig: existing.triggerConfig,
+      conditions: existing.conditions,
+      actions: existing.actions,
+      maxRetries: existing.maxRetries,
+      createdBy: userEmail,
+    },
+  });
+
+  return normalizeAutomationRow(copy);
+}
+
+export async function deleteOrganizationAutomation(
+  organizationId: string,
+  automationId: string,
+  db: DbClient = prisma
+) {
+  const existing = await db.automation.findFirst({
+    where: { id: automationId, organizationId },
+    select: { id: true },
+  });
+  if (!existing) {
+    throw new Error("Automation workflow not found.");
+  }
+  await db.automation.delete({ where: { id: automationId } });
+  return { deletedId: automationId };
+}
+
+export async function listAutomationExecutions(
+  organizationId: string,
+  params: { automationId?: string; status?: string; limit?: number } = {},
+  db: DbClient = prisma
+) {
+  const limit = Math.min(100, Math.max(1, Math.floor(params.limit || 30)));
+  const where: Record<string, unknown> = { organizationId };
+  if (params.automationId) where.automationId = params.automationId;
+  if (params.status && params.status !== "all") where.status = params.status;
+
+  try {
+    const rows = await db.automationExecution.findMany({
+      where,
+      include: {
+        automation: {
+          select: { id: true, name: true, triggerType: true },
+        },
+      },
+      orderBy: { createdAt: "desc" },
+      take: limit,
+    });
+
+    return rows.map((r: Record<string, unknown>) => ({
+      id: String(r.id),
+      automationId: String(r.automationId),
+      automationName: (r.automation as { name?: string } | null)?.name || "Automation",
+      triggerType: String(r.triggerType),
+      eventId: (r.eventId as string | null) ?? null,
+      contactId: (r.contactId as string | null) ?? null,
+      conversationId: (r.conversationId as string | null) ?? null,
+      status: String(r.status),
+      isTest: Boolean(r.isTest),
+      attempts: Number(r.attempts ?? 0),
+      maxAttempts: Number(r.maxAttempts ?? 3),
+      matchedConditions: Boolean(r.matchedConditions),
+      actionsExecuted: Number(r.actionsExecuted ?? 0),
+      actionsSucceeded: Number(r.actionsSucceeded ?? 0),
+      actionResults: parseJsonSafe<ActionExecutionOutcome[]>(r.actionResults, []),
+      errorMessage: (r.errorMessage as string | null) ?? null,
+      startedAt: r.startedAt ? new Date(r.startedAt as string | Date).toISOString() : null,
+      completedAt: r.completedAt ? new Date(r.completedAt as string | Date).toISOString() : null,
+      createdAt: r.createdAt ? new Date(r.createdAt as string | Date).toISOString() : null,
+    }));
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) {
+      return [];
+    }
+    throw err;
+  }
+}

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { normalizePhoneNumber, validateEnvironment, WhatsAppEnvironment } from "@/lib/whatsapp";
 import { requireActiveUserSession, handleAuthError } from "@/lib/admin-auth";
+import { dispatchAutomationEvent } from "@/lib/automation-engine";
 
 export const dynamic = "force-dynamic";
 
@@ -104,6 +105,18 @@ export async function POST(req: NextRequest) {
         environment,
       },
     });
+
+    if (!existing) {
+      await dispatchAutomationEvent({
+        organizationId: orgId,
+        environment,
+        triggerType: "new_contact",
+        eventId: `contact:${contact.id}`,
+        contactId: contact.id,
+      }).catch((autoErr) => {
+        console.error("[Contacts API] new_contact automation error:", autoErr);
+      });
+    }
 
     return NextResponse.json({ success: true, environment, contact });
   } catch (error: unknown) {

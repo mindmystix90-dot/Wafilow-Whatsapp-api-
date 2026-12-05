@@ -288,7 +288,17 @@ export async function getOrganizationDetails(id: string, db: DbClient = prisma) 
     try {
       org = await db.organization.findUnique({
         where: { id },
-        include: {
+        select: {
+          id: true,
+          name: true,
+          status: true,
+          planTier: true,
+          monthlyLimit: true,
+          wabaId: true,
+          phoneNumberId: true,
+          displayPhoneNumber: true,
+          createdAt: true,
+          updatedAt: true,
           users: {
             select: {
               id: true,
@@ -323,7 +333,14 @@ export async function getOrganizationDetails(id: string, db: DbClient = prisma) 
       if (isMissingTableOrColumnError(dbErr)) {
         org = await db.organization.findUnique({
           where: { id },
-          include: {
+          select: {
+            id: true,
+            name: true,
+            wabaId: true,
+            phoneNumberId: true,
+            displayPhoneNumber: true,
+            createdAt: true,
+            updatedAt: true,
             users: {
               select: {
                 id: true,
@@ -422,7 +439,19 @@ export async function createOrganization(
         status: "active",
         planTier,
         monthlyLimit,
-        webhookVerifyToken: `wafilow_${Math.random().toString(36).substring(2, 12)}`,
+        webhookVerifyToken: `wafilow_${crypto.randomBytes(8).toString("hex")}`,
+      },
+      select: {
+        id: true,
+        name: true,
+        status: true,
+        planTier: true,
+        monthlyLimit: true,
+        wabaId: true,
+        phoneNumberId: true,
+        displayPhoneNumber: true,
+        createdAt: true,
+        updatedAt: true,
       },
     });
 
@@ -514,6 +543,18 @@ export async function updateOrganization(
     const updated = await db.organization.update({
       where: { id },
       data: updateData,
+      select: {
+        id: true,
+        name: true,
+        status: true,
+        planTier: true,
+        monthlyLimit: true,
+        wabaId: true,
+        phoneNumberId: true,
+        displayPhoneNumber: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     });
 
     // Keep production WhatsAppConnection identifiers synchronized when present
@@ -687,8 +728,15 @@ export async function updateUserStatus(
   db: DbClient = prisma
 ) {
   try {
-    const user = await db.user.findUnique({ where: { id: userId } });
+    const user = await db.user.findUnique({
+      where: { id: userId },
+      select: { id: true, role: true, status: true },
+    });
     if (!user) throw new Error("User not found");
+
+    if (user.role === "super_admin" && newStatus === "suspended") {
+      throw new Error("Cannot suspend the designated platform owner account.");
+    }
 
     // Atomically bump sessionVersion in DB so existing sessions are invalidated across all instances
     const updated = await db.user.update({
@@ -1857,14 +1905,22 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
         remaining: Math.max(0, monthlyLimit - monthMessages),
         percentageUsed: monthlyLimit > 0 ? Math.min(100, Math.round((monthMessages / monthlyLimit) * 100)) : 0,
       },
-      whatsapp: whatsapp || {
-        status: "disconnected",
-        phoneNumberId: null,
-        displayPhoneNumber: null,
-        verifiedName: null,
-        lastCheckedAt: null,
-        lastError: null,
-      },
+      whatsapp: whatsapp
+        ? {
+            ...whatsapp,
+            lastError:
+              typeof whatsapp.lastError === "string"
+                ? whatsapp.lastError.replace(/EAA[A-Za-z0-9_]+/g, "[REDACTED_TOKEN]")
+                : null,
+          }
+        : {
+            status: "disconnected",
+            phoneNumberId: null,
+            displayPhoneNumber: null,
+            verifiedName: null,
+            lastCheckedAt: null,
+            lastError: null,
+          },
       subscriptionHistory,
       auditLogs: recentAuditLogs,
     };
