@@ -689,8 +689,11 @@ export async function sendWhatsAppMessage({
   environment: envInput = "production",
 }: {
   to: string;
-  type?: "text" | "template";
+  type?: "text" | "template" | "image" | "video" | "audio" | "document";
   text?: string;
+  mediaId?: string;
+  caption?: string;
+  filename?: string;
   template?: {
     name: string;
     language?: { code: string };
@@ -752,23 +755,28 @@ export async function sendWhatsAppMessage({
         ...(template?.components ? { components: template.components } : {}),
       },
     };
-  } else {
+  } else if (type === "text") {
     if (!text || !text.trim()) {
-      return {
-        success: false,
-        error: "Message text cannot be empty.",
-        environment,
-      };
+      return { success: false, error: "Message text cannot be empty.", environment };
     }
     payload = {
       messaging_product: "whatsapp",
       recipient_type: "individual",
       to: norm.digits,
       type: "text",
-      text: {
-        preview_url: false,
-        body: text.trim(),
-      },
+      text: { preview_url: false, body: text.trim() },
+    };
+  } else {
+    if (!mediaId) return { success: false, error: "A Meta media ID is required.", environment };
+    const media: Record<string, string> = { id: mediaId };
+    if (caption && ["image", "video", "document"].includes(type)) media.caption = caption;
+    if (filename && type === "document") media.filename = filename;
+    payload = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: norm.digits,
+      type,
+      [type]: media,
     };
   }
 
