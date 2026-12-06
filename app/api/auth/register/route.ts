@@ -88,7 +88,8 @@ export async function POST(req: NextRequest) {
         data: {
           name: cleanOrgName,
           planTier: "starter",
-          monthlyLimit: 5000,
+          // Trial quota is enforced from TenantBilling; keep the paid-plan override unset.
+          monthlyLimit: null,
           status: "active",
           webhookVerifyToken: `wafilow_${Math.random().toString(36).substring(2, 12)}_${Date.now().toString(36)}`,
           accessToken: null,
