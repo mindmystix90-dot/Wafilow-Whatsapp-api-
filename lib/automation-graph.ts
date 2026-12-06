@@ -91,7 +91,58 @@ export type AutomationAction =
   | {
       type: "end_workflow";
       note?: string;
+    }
+  | {
+      type: "ai_classify";
+      categories: string[];
+      tagPrefix?: string;
+      instructions?: string;
+    }
+  | {
+      type: "ai_generate_reply";
+      instructions: string;
+      sendReply?: boolean;
+      fallbackMessage?: string;
+    }
+  | {
+      type: "ai_detect_intent";
+      intents?: string[];
+      applyTag?: boolean;
+    }
+  | {
+      type: "ai_detect_sentiment";
+      applyTag?: boolean;
+    }
+  | {
+      type: "ai_qualify_lead";
+      criteria: string;
+      applyTag?: boolean;
+    }
+  | {
+      type: "ai_handoff_decision";
+      criteria?: string;
+      handoffMessage?: string;
     };
+
+export const ALLOWLISTED_AUTOMATION_ACTION_TYPES = new Set<string>([
+  "send_whatsapp_text",
+  "send_whatsapp_template",
+  "send_image",
+  "send_audio",
+  "send_document",
+  "assign_conversation",
+  "add_contact_tag",
+  "remove_contact_tag",
+  "update_contact_field",
+  "delay",
+  "end_workflow",
+  "ai_classify",
+  "ai_generate_reply",
+  "ai_detect_intent",
+  "ai_detect_sentiment",
+  "ai_qualify_lead",
+  "ai_handoff_decision",
+]);
 
 export interface AutomationTriggerConfig {
   keywords?: string[];
@@ -304,6 +355,12 @@ export function validateWorkflowGraph(
         errors.push(`Action node "${node.data?.label || node.id}" is missing action configuration.`);
         continue;
       }
+      if (!ALLOWLISTED_AUTOMATION_ACTION_TYPES.has(String((action as { type?: unknown }).type))) {
+        errors.push(
+          `Action node "${node.data?.label || node.id}" uses an unsupported action type "${String((action as { type?: unknown }).type)}".`
+        );
+        continue;
+      }
       if (action.type === "send_whatsapp_text" && !action.message?.trim()) {
         errors.push(`Action node "${node.data?.label || node.id}" requires reply message text.`);
       }
@@ -327,6 +384,20 @@ export function validateWorkflowGraph(
         if (!Number.isFinite(secs) || secs < 1 || secs > 30) {
           errors.push(`Delay node "${node.data?.label || node.id}" must be between 1 and 30 seconds.`);
         }
+      }
+      if (action.type === "ai_classify") {
+        const cats = Array.isArray(action.categories)
+          ? action.categories.map((c) => String(c).trim()).filter(Boolean)
+          : [];
+        if (cats.length < 2) {
+          errors.push(`AI Classification node "${node.data?.label || node.id}" requires at least 2 categories.`);
+        }
+      }
+      if (action.type === "ai_generate_reply" && !action.instructions?.trim()) {
+        errors.push(`AI Response node "${node.data?.label || node.id}" requires response instructions.`);
+      }
+      if (action.type === "ai_qualify_lead" && !action.criteria?.trim()) {
+        errors.push(`AI Lead Qualification node "${node.data?.label || node.id}" requires qualification criteria.`);
       }
     }
   }
@@ -552,5 +623,17 @@ export function actionLabel(actionType: AutomationAction["type"]): string {
       return "Delay / Wait";
     case "end_workflow":
       return "End Workflow";
+    case "ai_classify":
+      return "AI Classify Message";
+    case "ai_generate_reply":
+      return "AI Generate Reply";
+    case "ai_detect_intent":
+      return "AI Detect Intent";
+    case "ai_detect_sentiment":
+      return "AI Detect Sentiment";
+    case "ai_qualify_lead":
+      return "AI Qualify Lead";
+    case "ai_handoff_decision":
+      return "AI Human Handoff";
   }
 }

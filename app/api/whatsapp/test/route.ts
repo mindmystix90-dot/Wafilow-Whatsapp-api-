@@ -8,6 +8,12 @@ import {
 } from "@/lib/whatsapp";
 import { prisma } from "@/lib/prisma";
 import { requireActiveUserSession, handleAuthError } from "@/lib/admin-auth";
+import {
+  createMessageSchemaSafe,
+  extractPrismaErrorCode,
+  logInboxDiagnostic,
+  upsertConversationTimestampSchemaSafe,
+} from "@/lib/inbox-service";
 
 export async function POST(req: NextRequest) {
   try {
@@ -83,24 +89,32 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Persist contact & message to database for audit and inbox tracking with strict tenant isolation
+    // Persist contact, message & conversation to database for audit and inbox tracking with strict tenant isolation
     try {
       const existingContact = await prisma.contact.findUnique({
         where: { phoneNumber: norm.digits },
-        select: { id: true, organizationId: true },
+        select: { id: true, organizationId: true, environment: true },
       });
 
       if (existingContact && existingContact.organizationId && existingContact.organizationId !== orgId) {
-        console.warn("[Test Route] Skipping contact log: phone number belongs to a different organization.");
+        logInboxDiagnostic("warn", "test_route_contact_org_mismatch", {
+          organizationId: orgId,
+          environment,
+          contactId: existingContact.id,
+          reason: "Skipping contact log because phone number belongs to a different organization",
+        });
       } else {
+        const now = new Date();
         const contact = existingContact
           ? await prisma.contact.update({
               where: { id: existingContact.id },
               data: {
                 status: "active",
                 organizationId: orgId,
-                updatedAt: new Date(),
+                environment: existingContact.environment === "production" ? "production" : environment,
+                updatedAt: now,
               },
+              select: { id: true },
             })
           : await prisma.contact.create({
               data: {
@@ -112,23 +126,39 @@ export async function POST(req: NextRequest) {
                 organizationId: orgId,
                 environment,
               },
+              select: { id: true },
             });
 
-        await prisma.message.create({
-          data: {
-            contactId: contact.id,
-            organizationId: orgId,
-            environment,
-            wamId: sendResult.messageId,
-            direction: "outbound",
-            content: messageType === "text" && text ? text : `Template: hello_world (${environment.toUpperCase()} Ping)`,
-            type: messageType === "text" ? "text" : "template",
-            status: "sent",
-          },
+        await createMessageSchemaSafe({
+          contactId: contact.id,
+          organizationId: orgId,
+          environment,
+          wamId: sendResult.messageId,
+          direction: "outbound",
+          content:
+            messageType === "text" && text
+              ? text
+              : `Template: hello_world (${environment.toUpperCase()} Ping)`,
+          type: messageType === "text" ? "text" : "template",
+          status: "sent",
+          timestamp: now,
+        });
+
+        await upsertConversationTimestampSchemaSafe({
+          contactId: contact.id,
+          organizationId: orgId,
+          environment,
+          messageTimestamp: now,
         });
       }
     } catch (dbErr) {
-      console.warn("[Test Route] Warning: could not log test message to DB:", dbErr);
+      logInboxDiagnostic("error", "test_route_persistence_failed", {
+        organizationId: orgId,
+        environment,
+        wamId: sendResult.messageId ?? null,
+        errorCode: extractPrismaErrorCode(dbErr),
+        reason: "Could not persist outbound test message to database",
+      });
     }
 
     return NextResponse.json({

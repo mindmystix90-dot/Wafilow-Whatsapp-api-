@@ -10,6 +10,13 @@ import {
 import { readPrivateMediaObject } from "@/lib/media-storage";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
 import {
+  AIEngineDeps,
+  generateAICompletion,
+  sanitizeUntrustedText,
+  wrapUntrustedCustomerText,
+} from "@/lib/ai-engine";
+import { getTenantKnowledgeContext } from "@/lib/ai-chatbot";
+import {
   AutomationTriggerType,
   AutomationStatus,
   ConditionOperator,
@@ -94,6 +101,7 @@ export interface ActionExecutionOutcome {
   errorType?: string;
   retryable?: boolean;
   simulated?: boolean;
+  aiOutput?: Record<string, unknown>;
 }
 
 export interface AutomationRunSummary {
@@ -118,6 +126,7 @@ export interface AutomationEngineDeps {
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
   maxMessagesPerContactPerMinute?: number;
+  aiDeps?: AIEngineDeps;
 }
 
 const VALID_TRIGGER_TYPES = new Set<AutomationTriggerType>([
@@ -284,6 +293,99 @@ export function validateAutomationAction(action: unknown): AutomationAction {
     case "end_workflow": {
       const note = typeof a.note === "string" ? a.note.trim().slice(0, 160) : undefined;
       return { type: "end_workflow", ...(note ? { note } : {}) };
+    }
+    case "ai_classify": {
+      const rawCats = Array.isArray(a.categories)
+        ? a.categories
+        : typeof a.categories === "string"
+        ? a.categories.split(",")
+        : [];
+      const categories = rawCats
+        .map((c) => String(c).trim().slice(0, 48))
+        .filter(Boolean)
+        .slice(0, 12);
+      if (categories.length < 2) {
+        throw new Error("AI classification action requires at least 2 categories.");
+      }
+      const tagPrefix =
+        typeof a.tagPrefix === "string" && a.tagPrefix.trim()
+          ? a.tagPrefix.trim().slice(0, 32)
+          : "category";
+      const instructions =
+        typeof a.instructions === "string" && a.instructions.trim()
+          ? a.instructions.trim().slice(0, 600)
+          : undefined;
+      return {
+        type: "ai_classify",
+        categories,
+        tagPrefix,
+        ...(instructions ? { instructions } : {}),
+      };
+    }
+    case "ai_generate_reply": {
+      const instructions =
+        typeof a.instructions === "string" ? a.instructions.trim().slice(0, 1000) : "";
+      if (!instructions) {
+        throw new Error("AI reply generation action requires instructions.");
+      }
+      const fallbackMessage =
+        typeof a.fallbackMessage === "string" && a.fallbackMessage.trim()
+          ? a.fallbackMessage.trim().slice(0, 800)
+          : undefined;
+      return {
+        type: "ai_generate_reply",
+        instructions,
+        sendReply: a.sendReply !== false,
+        ...(fallbackMessage ? { fallbackMessage } : {}),
+      };
+    }
+    case "ai_detect_intent": {
+      const rawIntents = Array.isArray(a.intents)
+        ? a.intents
+        : typeof a.intents === "string"
+        ? a.intents.split(",")
+        : ["sales", "support", "billing", "complaint", "general"];
+      const intents = rawIntents
+        .map((v) => String(v).trim().slice(0, 48))
+        .filter(Boolean)
+        .slice(0, 12);
+      return {
+        type: "ai_detect_intent",
+        intents: intents.length > 0 ? intents : ["sales", "support", "billing", "general"],
+        applyTag: a.applyTag !== false,
+      };
+    }
+    case "ai_detect_sentiment": {
+      return {
+        type: "ai_detect_sentiment",
+        applyTag: a.applyTag !== false,
+      };
+    }
+    case "ai_qualify_lead": {
+      const criteria = typeof a.criteria === "string" ? a.criteria.trim().slice(0, 1000) : "";
+      if (!criteria) {
+        throw new Error("AI lead qualification action requires qualification criteria.");
+      }
+      return {
+        type: "ai_qualify_lead",
+        criteria,
+        applyTag: a.applyTag !== false,
+      };
+    }
+    case "ai_handoff_decision": {
+      const criteria =
+        typeof a.criteria === "string" && a.criteria.trim()
+          ? a.criteria.trim().slice(0, 800)
+          : undefined;
+      const handoffMessage =
+        typeof a.handoffMessage === "string" && a.handoffMessage.trim()
+          ? a.handoffMessage.trim().slice(0, 800)
+          : undefined;
+      return {
+        type: "ai_handoff_decision",
+        ...(criteria ? { criteria } : {}),
+        ...(handoffMessage ? { handoffMessage } : {}),
+      };
     }
     default:
       throw new Error(`Unsupported automation action type: "${String(a.type)}".`);
@@ -721,7 +823,7 @@ async function executeSingleActionWithRetry(
     maxRetries: number;
     dryRun: boolean;
   },
-  deps: Required<AutomationEngineDeps>
+  deps: Required<Omit<AutomationEngineDeps, "aiDeps">> & Pick<AutomationEngineDeps, "aiDeps">
 ): Promise<ActionExecutionOutcome> {
   const { db, sendMessage, sleep, now, maxMessagesPerContactPerMinute } = deps;
 
@@ -804,7 +906,7 @@ async function executeSingleActionWithRetry(
         });
 
         if (sendRes.success) {
-          // Persist outbound message in the tenant's inbox
+          // Persist outbound message in the tenant's inbox (explicit select avoids P2022 on optional media columns)
           await db.message.create({
             data: {
               contactId: ctx.contact.id,
@@ -816,6 +918,7 @@ async function executeSingleActionWithRetry(
               type: "text",
               status: "sent",
             },
+            select: { id: true },
           });
 
           if (ctx.conversationId && db?.conversation?.update) {
@@ -823,6 +926,7 @@ async function executeSingleActionWithRetry(
               .update({
                 where: { id: ctx.conversationId },
                 data: { lastMessageAt: now() },
+                select: { id: true },
               })
               .catch(() => {});
           }
@@ -899,10 +1003,15 @@ async function executeSingleActionWithRetry(
               type: "template",
               status: "sent",
             },
+            select: { id: true },
           });
           if (ctx.conversationId && db?.conversation?.update) {
             await db.conversation
-              .update({ where: { id: ctx.conversationId }, data: { lastMessageAt: now() } })
+              .update({
+                where: { id: ctx.conversationId },
+                data: { lastMessageAt: now() },
+                select: { id: true },
+              })
               .catch(() => {});
           }
           return {
@@ -1051,25 +1160,47 @@ async function executeSingleActionWithRetry(
         });
 
         if (sendRes.success) {
-          await db.message.create({
-            data: {
-              contactId: ctx.contact.id,
-              organizationId: ctx.organizationId,
-              environment: ctx.environment,
-              wamId: sendRes.messageId || undefined,
-              direction: "outbound",
-              content: renderedCaption || `[${expectedMediaType.toUpperCase()}: ${asset.fileName}]`,
-              type: expectedMediaType,
-              status: "sent",
-              mediaAssetId: asset.id,
-              mediaId: uploadRes.mediaId,
-              mediaMimeType: asset.mimeType,
-              mediaFileName: asset.fileName,
-            },
-          });
+          try {
+            await db.message.create({
+              data: {
+                contactId: ctx.contact.id,
+                organizationId: ctx.organizationId,
+                environment: ctx.environment,
+                wamId: sendRes.messageId || undefined,
+                direction: "outbound",
+                content: renderedCaption || `[${expectedMediaType.toUpperCase()}: ${asset.fileName}]`,
+                type: expectedMediaType,
+                status: "sent",
+                mediaAssetId: asset.id,
+                mediaId: uploadRes.mediaId,
+                mediaMimeType: asset.mimeType,
+                mediaFileName: asset.fileName,
+              },
+              select: { id: true },
+            });
+          } catch (mediaMsgErr) {
+            if (!isMissingTableOrColumnError(mediaMsgErr)) throw mediaMsgErr;
+            await db.message.create({
+              data: {
+                contactId: ctx.contact.id,
+                organizationId: ctx.organizationId,
+                environment: ctx.environment,
+                wamId: sendRes.messageId || undefined,
+                direction: "outbound",
+                content: renderedCaption || `[${expectedMediaType.toUpperCase()}: ${asset.fileName}]`,
+                type: expectedMediaType,
+                status: "sent",
+              },
+              select: { id: true },
+            });
+          }
           if (ctx.conversationId && db?.conversation?.update) {
             await db.conversation
-              .update({ where: { id: ctx.conversationId }, data: { lastMessageAt: now() } })
+              .update({
+                where: { id: ctx.conversationId },
+                data: { lastMessageAt: now() },
+                select: { id: true },
+              })
               .catch(() => {});
           }
           return {
@@ -1225,6 +1356,451 @@ async function executeSingleActionWithRetry(
         return { actionType: action.type, branch, success: true, attempts };
       }
 
+      if (
+        action.type === "ai_classify" ||
+        action.type === "ai_generate_reply" ||
+        action.type === "ai_detect_intent" ||
+        action.type === "ai_detect_sentiment" ||
+        action.type === "ai_qualify_lead" ||
+        action.type === "ai_handoff_decision"
+      ) {
+        const aiDeps: AIEngineDeps = {
+          db,
+          ...(deps.aiDeps || {}),
+        };
+
+        const addTagSafe = async (tagToAdd: string) => {
+          const cleanTag = tagToAdd.trim().slice(0, 64);
+          if (!cleanTag || !db?.contact?.update) return;
+          const currentTags = parseTags(ctx.contact.tags);
+          if (!currentTags.some((t) => t.toLowerCase() === cleanTag.toLowerCase())) {
+            const updatedTags = [...currentTags, cleanTag].join(", ");
+            await db.contact
+              .update({
+                where: { id: ctx.contact.id },
+                data: { tags: updatedTags, updatedAt: now() },
+              })
+              .catch(() => {});
+            ctx.contact.tags = updatedTags;
+          }
+        };
+
+        const updateAIStateSafe = async (patch: Record<string, unknown>) => {
+          if (!db?.aIConversationState?.upsert) return;
+          await db.aIConversationState
+            .upsert({
+              where: {
+                organizationId_contactId_environment: {
+                  organizationId: ctx.organizationId,
+                  contactId: ctx.contact.id,
+                  environment: ctx.environment,
+                },
+              },
+              create: {
+                organizationId: ctx.organizationId,
+                contactId: ctx.contact.id,
+                environment: ctx.environment,
+                ...patch,
+              },
+              update: patch,
+              select: { id: true },
+            })
+            .catch(() => {});
+        };
+
+        const parseJsonLoose = (raw: string): Record<string, unknown> => {
+          const stripped = (raw || "")
+            .trim()
+            .replace(/^```(?:json)?\s*/i, "")
+            .replace(/\s*```$/i, "")
+            .trim();
+          try {
+            const p = JSON.parse(stripped);
+            return p && typeof p === "object" && !Array.isArray(p) ? p : { raw: stripped };
+          } catch {
+            return { raw: stripped };
+          }
+        };
+
+        if (action.type === "ai_classify") {
+          const aiRes = await generateAICompletion(
+            {
+              organizationId: ctx.organizationId,
+              feature: "automation_action",
+              systemPrompt: `Classify the customer WhatsApp message into exactly one of these categories: ${action.categories.join(", ")}. ${
+                action.instructions ? `Additional rules: ${sanitizeUntrustedText(action.instructions, 500)}` : ""
+              }\nReturn strict JSON: {"category":"<one of the categories>","confidence":"high|medium|low","reason":"<brief reason>"}`,
+              userPrompt: wrapUntrustedCustomerText(ctx.messageContent),
+              jsonMode: true,
+              maxOutputTokens: 200,
+            },
+            aiDeps
+          );
+          if (!aiRes.success) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: aiRes.error || "AI classification failed.",
+              errorType: aiRes.errorCode,
+              retryable: false,
+            };
+          }
+          const parsed = parseJsonLoose(aiRes.text);
+          const matchedCat =
+            action.categories.find(
+              (c) => c.toLowerCase() === String(parsed.category || "").trim().toLowerCase()
+            ) || action.categories[0];
+          const tagLabel = `${action.tagPrefix || "category"}:${matchedCat}`;
+          await addTagSafe(tagLabel);
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            aiOutput: {
+              category: matchedCat,
+              tagApplied: tagLabel,
+              confidence: parsed.confidence || "medium",
+              reason: parsed.reason || "",
+            },
+          };
+        }
+
+        if (action.type === "ai_detect_intent") {
+          const intents = action.intents?.length
+            ? action.intents
+            : ["sales", "support", "billing", "complaint", "general"];
+          const aiRes = await generateAICompletion(
+            {
+              organizationId: ctx.organizationId,
+              feature: "automation_action",
+              systemPrompt: `Detect the customer's primary intent from: ${intents.join(", ")}.\nReturn strict JSON: {"intent":"<intent>","confidence":"high|medium|low","summary":"<short summary>"}`,
+              userPrompt: wrapUntrustedCustomerText(ctx.messageContent),
+              jsonMode: true,
+              maxOutputTokens: 200,
+            },
+            aiDeps
+          );
+          if (!aiRes.success) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: aiRes.error || "AI intent detection failed.",
+              errorType: aiRes.errorCode,
+              retryable: false,
+            };
+          }
+          const parsed = parseJsonLoose(aiRes.text);
+          const intent = String(parsed.intent || intents[0]).trim().slice(0, 48);
+          await updateAIStateSafe({ lastIntent: intent });
+          if (action.applyTag !== false) await addTagSafe(`intent:${intent}`);
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            aiOutput: { intent, confidence: parsed.confidence || "medium", summary: parsed.summary || "" },
+          };
+        }
+
+        if (action.type === "ai_detect_sentiment") {
+          const aiRes = await generateAICompletion(
+            {
+              organizationId: ctx.organizationId,
+              feature: "automation_action",
+              systemPrompt:
+                'Detect customer sentiment as one of: "positive", "neutral", "negative", "urgent".\nReturn strict JSON: {"sentiment":"positive|neutral|negative|urgent","reason":"<brief reason>"}',
+              userPrompt: wrapUntrustedCustomerText(ctx.messageContent),
+              jsonMode: true,
+              maxOutputTokens: 160,
+            },
+            aiDeps
+          );
+          if (!aiRes.success) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: aiRes.error || "AI sentiment detection failed.",
+              errorType: aiRes.errorCode,
+              retryable: false,
+            };
+          }
+          const parsed = parseJsonLoose(aiRes.text);
+          const rawSent = String(parsed.sentiment || "neutral").trim().toLowerCase();
+          const sentiment = ["positive", "neutral", "negative", "urgent"].includes(rawSent)
+            ? rawSent
+            : "neutral";
+          await updateAIStateSafe({ lastSentiment: sentiment });
+          if (action.applyTag !== false) await addTagSafe(`sentiment:${sentiment}`);
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            aiOutput: { sentiment, reason: parsed.reason || "" },
+          };
+        }
+
+        if (action.type === "ai_qualify_lead") {
+          const aiRes = await generateAICompletion(
+            {
+              organizationId: ctx.organizationId,
+              feature: "automation_action",
+              systemPrompt: `Qualify this WhatsApp lead using these criteria: ${sanitizeUntrustedText(action.criteria, 800)}.\nReturn strict JSON: {"tier":"hot|warm|cold|unqualified","score":0,"reason":"<brief reason>"}`,
+              userPrompt: wrapUntrustedCustomerText(ctx.messageContent),
+              jsonMode: true,
+              maxOutputTokens: 200,
+            },
+            aiDeps
+          );
+          if (!aiRes.success) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: aiRes.error || "AI lead qualification failed.",
+              errorType: aiRes.errorCode,
+              retryable: false,
+            };
+          }
+          const parsed = parseJsonLoose(aiRes.text);
+          const rawTier = String(parsed.tier || "warm").trim().toLowerCase();
+          const tier = ["hot", "warm", "cold", "unqualified"].includes(rawTier) ? rawTier : "warm";
+          await updateAIStateSafe({ leadQualification: tier });
+          if (action.applyTag !== false) await addTagSafe(`lead:${tier}`);
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            aiOutput: { tier, score: Number(parsed.score ?? 50), reason: parsed.reason || "" },
+          };
+        }
+
+        if (action.type === "ai_handoff_decision") {
+          const aiRes = await generateAICompletion(
+            {
+              organizationId: ctx.organizationId,
+              feature: "automation_action",
+              systemPrompt: `Decide whether this WhatsApp conversation requires human agent handoff. ${
+                action.criteria ? `Escalation criteria: ${sanitizeUntrustedText(action.criteria, 600)}` : ""
+              }\nReturn strict JSON: {"handoff":true|false,"reason":"<brief reason>"}`,
+              userPrompt: wrapUntrustedCustomerText(ctx.messageContent),
+              jsonMode: true,
+              maxOutputTokens: 160,
+            },
+            aiDeps
+          );
+          if (!aiRes.success) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: aiRes.error || "AI handoff evaluation failed.",
+              errorType: aiRes.errorCode,
+              retryable: false,
+            };
+          }
+          const parsed = parseJsonLoose(aiRes.text);
+          const handoff = parsed.handoff === true;
+          let messageId: string | undefined;
+          if (handoff) {
+            await updateAIStateSafe({
+              handoffActive: true,
+              handoffReason: String(parsed.reason || "Automation AI handoff").slice(0, 200),
+              handoffAt: now(),
+            });
+            await addTagSafe("needs_human");
+            if (action.handoffMessage?.trim()) {
+              const lastInbound = await db.message.findFirst({
+                where: {
+                  contactId: ctx.contact.id,
+                  organizationId: ctx.organizationId,
+                  direction: "inbound",
+                  environment: ctx.environment,
+                },
+                orderBy: { timestamp: "desc" },
+                select: { timestamp: true },
+              });
+              if (calculateCustomerWindow(lastInbound?.timestamp).isOpen) {
+                const sendRes = await sendMessage({
+                  to: ctx.contact.phoneNumber,
+                  type: "text",
+                  text: action.handoffMessage.trim(),
+                  organizationId: ctx.organizationId,
+                  environment: ctx.environment,
+                });
+                if (sendRes.success) {
+                  messageId = sendRes.messageId;
+                  await db.message
+                    .create({
+                      data: {
+                        contactId: ctx.contact.id,
+                        organizationId: ctx.organizationId,
+                        environment: ctx.environment,
+                        wamId: sendRes.messageId || undefined,
+                        direction: "outbound",
+                        content: action.handoffMessage.trim(),
+                        type: "text",
+                        status: "sent",
+                      },
+                      select: { id: true },
+                    })
+                    .catch(() => {});
+                }
+              }
+            }
+          }
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            messageId,
+            aiOutput: { handoff, reason: parsed.reason || "" },
+          };
+        }
+
+        if (action.type === "ai_generate_reply") {
+          const kb = await getTenantKnowledgeContext(ctx.organizationId, ctx.messageContent, db);
+          const aiRes = await generateAICompletion(
+            {
+              organizationId: ctx.organizationId,
+              feature: "automation_action",
+              systemPrompt: `Draft a helpful, concise WhatsApp reply following these instructions: ${sanitizeUntrustedText(
+                action.instructions,
+                900
+              )}${kb.renderedContext ? `\n\n<tenant_knowledge_base>\n${kb.renderedContext}\n</tenant_knowledge_base>` : ""}\nReturn plain reply text only (under 900 characters).`,
+              userPrompt: wrapUntrustedCustomerText(ctx.messageContent),
+              maxOutputTokens: 400,
+            },
+            aiDeps
+          );
+
+          const generatedText = aiRes.success
+            ? aiRes.text.trim()
+            : action.fallbackMessage?.trim() || "";
+
+          if (!generatedText) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: aiRes.error || "AI reply generation failed.",
+              errorType: aiRes.errorCode,
+              retryable: false,
+            };
+          }
+
+          if (action.sendReply === false) {
+            return {
+              actionType: action.type,
+              branch,
+              success: true,
+              attempts,
+              aiOutput: { reply: generatedText, usedFallback: !aiRes.success, sent: false },
+            };
+          }
+
+          // Enforce 24-hour WhatsApp window strictly before sending
+          const lastInbound = await db.message.findFirst({
+            where: {
+              contactId: ctx.contact.id,
+              organizationId: ctx.organizationId,
+              direction: "inbound",
+              environment: ctx.environment,
+            },
+            orderBy: { timestamp: "desc" },
+            select: { timestamp: true },
+          });
+          if (!calculateCustomerWindow(lastInbound?.timestamp).isOpen) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error:
+                "24-hour WhatsApp customer service window is closed. Automated AI reply blocked.",
+              errorType: "window_closed",
+              retryable: false,
+              aiOutput: { reply: generatedText, sent: false },
+            };
+          }
+
+          if (
+            !checkAutomationRateLimit(
+              ctx.organizationId,
+              ctx.contact.id,
+              now().getTime(),
+              maxMessagesPerContactPerMinute
+            )
+          ) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: "Rate limit exceeded for automated replies to this contact.",
+              errorType: "rate_limited",
+              retryable: false,
+            };
+          }
+
+          const sendRes = await sendMessage({
+            to: ctx.contact.phoneNumber,
+            type: "text",
+            text: generatedText,
+            organizationId: ctx.organizationId,
+            environment: ctx.environment,
+          });
+          if (!sendRes.success) {
+            return {
+              actionType: action.type,
+              branch,
+              success: false,
+              attempts,
+              error: sendRes.error || "WhatsApp AI reply dispatch failed.",
+              errorType: sendRes.errorType,
+              retryable: false,
+            };
+          }
+
+          await db.message
+            .create({
+              data: {
+                contactId: ctx.contact.id,
+                organizationId: ctx.organizationId,
+                environment: ctx.environment,
+                wamId: sendRes.messageId || undefined,
+                direction: "outbound",
+                content: generatedText,
+                type: "text",
+                status: "sent",
+              },
+              select: { id: true },
+            })
+            .catch(() => {});
+
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            messageId: sendRes.messageId,
+            aiOutput: { reply: generatedText, usedFallback: !aiRes.success, sent: true },
+          };
+        }
+      }
+
       return {
         actionType: (action as { type: AutomationAction["type"] }).type,
         branch,
@@ -1269,12 +1845,13 @@ export async function executeAutomationWorkflow(
   event: AutomationTriggerEvent,
   customDeps: AutomationEngineDeps = {}
 ): Promise<AutomationRunSummary> {
-  const deps: Required<AutomationEngineDeps> = {
+  const deps: Required<Omit<AutomationEngineDeps, "aiDeps">> & Pick<AutomationEngineDeps, "aiDeps"> = {
     db: customDeps.db || prisma,
     sendMessage: customDeps.sendMessage || sendWhatsAppMessage,
     sleep: customDeps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms))),
     now: customDeps.now || (() => new Date()),
     maxMessagesPerContactPerMinute: customDeps.maxMessagesPerContactPerMinute ?? 6,
+    aiDeps: customDeps.aiDeps,
   };
 
   const { db } = deps;

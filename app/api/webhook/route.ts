@@ -6,6 +6,7 @@ import {
   WhatsAppEnvironment,
 } from "@/lib/whatsapp";
 import { dispatchAutomationEvent } from "@/lib/automation-engine";
+import { handleInboundChatbotMessage } from "@/lib/ai-chatbot";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
 import {
   ALLOWED_MEDIA_SPECS,
@@ -15,6 +16,12 @@ import {
   sanitizeMediaFileName,
   uploadPrivateMediaObject,
 } from "@/lib/media-storage";
+import {
+  extractPrismaErrorCode,
+  logInboxDiagnostic,
+  persistIncomingWebhookMessage,
+  processWebhookStatusUpdate,
+} from "@/lib/inbox-service";
 import crypto from "crypto";
 
 export function verifyMetaSignature(
@@ -307,12 +314,12 @@ function normalizeWaDigits(raw?: string): string {
 }
 
 /**
- * Persists a single normalized message with deduplication and tenant/environment isolation.
+ * Persists a single normalized message with optional private media archival,
+ * deduplication, schema-safe selects, and strict tenant/environment isolation.
  */
 async function persistWebhookMessage(params: {
   wamId: string;
   orgId: string;
-  orgName: string;
   environment: string;
   targetCustomerPhone: string;
   contactName: string;
@@ -327,87 +334,17 @@ async function persistWebhookMessage(params: {
   mediaFileName?: string;
   archiveInboundMedia?: boolean;
 }) {
-  const {
-    wamId,
-    orgId,
-    orgName,
-    environment,
-    targetCustomerPhone,
-    contactName,
-    direction,
-    contentText,
-    msgType,
-    status,
-    msgTimestamp,
-    contactTag,
-    mediaId,
-    mediaMimeType,
-    mediaFileName,
-    archiveInboundMedia,
-  } = params;
-
-  const existingMsg = await prisma.message.findUnique({
-    where: { wamId },
-    select: { id: true },
-  });
-  if (existingMsg) {
-    return { skipped: true };
-  }
-
-  // Respect existing contact ownership to prevent cross-tenant overwrite
-  const existingContact = await prisma.contact.findUnique({
-    where: { phoneNumber: targetCustomerPhone },
-    select: { id: true, organizationId: true, name: true },
-  });
-
-  if (existingContact?.organizationId && existingContact.organizationId !== orgId) {
-    console.warn(
-      `[Meta Webhook] Skipping contact ${targetCustomerPhone} owned by a different organization.`
-    );
-    return { skipped: true };
-  }
-
-  const isNewContact = !existingContact;
-  let contact;
-  if (existingContact) {
-    contact = await prisma.contact.update({
-      where: { id: existingContact.id },
-      data: {
-        name:
-          contactName && !contactName.startsWith("+")
-            ? contactName
-            : existingContact.name,
-        waId: targetCustomerPhone,
-        organizationId: orgId,
-        environment,
-        updatedAt: new Date(),
-      },
-    });
-  } else {
-    contact = await prisma.contact.create({
-      data: {
-        name: contactName,
-        phoneNumber: targetCustomerPhone,
-        waId: targetCustomerPhone,
-        status: "active",
-        organizationId: orgId,
-        environment,
-        tags: contactTag,
-      },
-    });
-  }
-
   let archivedMediaAssetId: string | undefined;
-  let resolvedMediaMimeType = mediaMimeType;
-  let resolvedMediaFileName = mediaFileName;
+  let resolvedMediaMimeType = params.mediaMimeType;
+  let resolvedMediaFileName = params.mediaFileName;
 
-  if (archiveInboundMedia && direction === "inbound" && mediaId) {
+  if (params.archiveInboundMedia && params.direction === "inbound" && params.mediaId) {
     const archived = await archiveInboundMediaToPrivateLibrary({
-      orgId,
-      environment,
-      mediaId,
-      declaredMimeType: mediaMimeType,
-      declaredFileName: mediaFileName,
+      orgId: params.orgId,
+      environment: params.environment,
+      mediaId: params.mediaId,
+      declaredMimeType: params.mediaMimeType,
+      declaredFileName: params.mediaFileName,
     });
     if (archived) {
       archivedMediaAssetId = archived.mediaAssetId;
@@ -416,93 +353,23 @@ async function persistWebhookMessage(params: {
     }
   }
 
-  try {
-    await prisma.message.create({
-      data: {
-        contactId: contact.id,
-        organizationId: orgId,
-        environment,
-        wamId,
-        direction,
-        content: contentText,
-        type: msgType || "text",
-        status,
-        timestamp: msgTimestamp,
-        ...(archivedMediaAssetId ? { mediaAssetId: archivedMediaAssetId } : {}),
-        ...(mediaId ? { mediaId } : {}),
-        ...(resolvedMediaMimeType ? { mediaMimeType: resolvedMediaMimeType } : {}),
-        ...(resolvedMediaFileName ? { mediaFileName: resolvedMediaFileName } : {}),
-      },
-    });
-  } catch (createErr: unknown) {
-    // Handle concurrent duplicate webhook race cleanly via unique wamId constraint
-    if ((createErr as { code?: string })?.code === "P2002") {
-      return { skipped: true };
-    }
-    if (isMissingTableOrColumnError(createErr)) {
-      try {
-        await prisma.message.create({
-          data: {
-            contactId: contact.id,
-            organizationId: orgId,
-            environment,
-            wamId,
-            direction,
-            content: contentText,
-            type: msgType || "text",
-            status,
-            timestamp: msgTimestamp,
-          },
-        });
-      } catch (fallbackErr: unknown) {
-        if ((fallbackErr as { code?: string })?.code === "P2002") {
-          return { skipped: true };
-        }
-        throw fallbackErr;
-      }
-    } else {
-      throw createErr;
-    }
-  }
-
-  const existingConv = await prisma.conversation.findFirst({
-    where: { contactId: contact.id, organizationId: orgId, environment },
+  return persistIncomingWebhookMessage({
+    wamId: params.wamId,
+    orgId: params.orgId,
+    environment: params.environment,
+    targetCustomerPhone: params.targetCustomerPhone,
+    contactName: params.contactName,
+    direction: params.direction,
+    contentText: params.contentText,
+    msgType: params.msgType,
+    status: params.status,
+    msgTimestamp: params.msgTimestamp,
+    contactTag: params.contactTag,
+    mediaAssetId: archivedMediaAssetId,
+    mediaId: params.mediaId,
+    mediaMimeType: resolvedMediaMimeType,
+    mediaFileName: resolvedMediaFileName,
   });
-
-  let conversationId: string;
-  if (existingConv) {
-    const latestTimestamp =
-      existingConv.lastMessageAt && existingConv.lastMessageAt > msgTimestamp
-        ? existingConv.lastMessageAt
-        : msgTimestamp;
-
-    await prisma.conversation.update({
-      where: { id: existingConv.id },
-      data: { lastMessageAt: latestTimestamp, status: "open" },
-    });
-    conversationId = existingConv.id;
-  } else {
-    const createdConv = await prisma.conversation.create({
-      data: {
-        contactId: contact.id,
-        organizationId: orgId,
-        environment,
-        lastMessageAt: msgTimestamp,
-        status: "open",
-      },
-    });
-    conversationId = createdConv.id;
-  }
-
-  console.log(
-    `[Meta Webhook] Stored ${direction} message ${wamId} [${environment.toUpperCase()}] in Org ${orgName}`
-  );
-  return {
-    skipped: false,
-    contactId: contact.id,
-    conversationId,
-    isNewContact,
-  };
 }
 
 /**
@@ -536,6 +403,7 @@ export async function POST(req: NextRequest) {
     }
 
     const entries = body.entry || [];
+    let persistenceErrors = 0;
 
     for (const entry of entries) {
       const wabaId: string | undefined = entry.id;
@@ -551,9 +419,12 @@ export async function POST(req: NextRequest) {
         // 1. Resolve Organization & Environment strictly: NEVER attach to arbitrary first organization
         const resolved = await resolveOrganizationAndConnectionForWebhook(phoneNumberId, wabaId);
         if (!resolved) {
-          console.warn(
-            `[Meta Webhook] Received ${change.field} webhook for unconfigured WABA/Phone (${phoneNumberId} / ${wabaId}). Skipping to preserve tenant isolation.`
-          );
+          logInboxDiagnostic("warn", "webhook_connection_unmapped", {
+            field: change.field,
+            phoneNumberId: phoneNumberId ?? null,
+            wabaId: wabaId ?? null,
+            reason: "No WhatsApp connection or organization matched incoming webhook metadata",
+          });
           continue;
         }
 
@@ -568,28 +439,23 @@ export async function POST(req: NextRequest) {
             const errorMessage = statusObj.errors?.[0]?.message || statusObj.errors?.[0]?.title;
 
             try {
-              const existingMsg = await prisma.message.findUnique({
-                where: { wamId },
+              await processWebhookStatusUpdate({
+                wamId,
+                orgId,
+                environment,
+                newStatus,
+                errorMessage,
               });
-
-              if (existingMsg) {
-                if (existingMsg.organizationId && existingMsg.organizationId !== orgId) {
-                  console.warn(
-                    `[Meta Webhook] Tenant isolation violation: status update for message ${wamId} does not belong to Org ${orgId}`
-                  );
-                  continue;
-                }
-
-                await prisma.message.update({
-                  where: { id: existingMsg.id },
-                  data: {
-                    status: newStatus,
-                    ...(errorMessage ? { errorMessage } : {}),
-                  },
-                });
-              }
             } catch (statusErr) {
-              console.error(`[Meta Webhook] Error updating status for message ${wamId}:`, statusErr);
+              persistenceErrors += 1;
+              logInboxDiagnostic("error", "webhook_status_update_failed", {
+                organizationId: orgId,
+                environment,
+                wamId,
+                field: change.field,
+                errorCode: extractPrismaErrorCode(statusErr),
+                reason: "Failed to persist outbound message status update",
+              });
             }
           }
         }
@@ -622,7 +488,6 @@ export async function POST(req: NextRequest) {
                 const persisted = await persistWebhookMessage({
                   wamId: msg.id,
                   orgId,
-                  orgName: resolved.name,
                   environment,
                   targetCustomerPhone,
                   contactName,
@@ -659,7 +524,14 @@ export async function POST(req: NextRequest) {
                       messageContent: contentText,
                       messageType: msg.type || "text",
                     }).catch((autoErr) => {
-                      console.error("[Meta Webhook] new_contact automation error:", autoErr);
+                      logInboxDiagnostic("error", "webhook_automation_dispatch_failed", {
+                        organizationId: orgId,
+                        environment,
+                        contactId: persisted.contactId,
+                        wamId: msg.id,
+                        errorCode: extractPrismaErrorCode(autoErr),
+                        reason: "new_contact automation dispatch failed",
+                      });
                     });
                   }
 
@@ -673,11 +545,47 @@ export async function POST(req: NextRequest) {
                     messageContent: contentText,
                     messageType: msg.type || "text",
                   }).catch((autoErr) => {
-                    console.error("[Meta Webhook] incoming_message automation error:", autoErr);
+                    logInboxDiagnostic("error", "webhook_automation_dispatch_failed", {
+                      organizationId: orgId,
+                      environment,
+                      contactId: persisted.contactId,
+                      wamId: msg.id,
+                      errorCode: extractPrismaErrorCode(autoErr),
+                      reason: "incoming_message automation dispatch failed",
+                    });
+                  });
+
+                  // Invoke tenant-scoped AI Customer Chatbot (idempotent, handoff- & 24h-window-aware)
+                  await handleInboundChatbotMessage({
+                    organizationId: orgId,
+                    contactId: persisted.contactId,
+                    contactPhone: targetCustomerPhone,
+                    conversationId: persisted.conversationId,
+                    environment: envTyped,
+                    inboundWamId: msg.id,
+                    messageContent: contentText,
+                    lastInboundTimestamp: msgTimestamp,
+                  }).catch((aiErr) => {
+                    logInboxDiagnostic("error", "webhook_ai_chatbot_failed", {
+                      organizationId: orgId,
+                      environment,
+                      contactId: persisted.contactId,
+                      wamId: msg.id,
+                      errorCode: extractPrismaErrorCode(aiErr),
+                      reason: "AI chatbot inbound handling failed safely",
+                    });
                   });
                 }
               } catch (saveErr) {
-                console.error("[Meta Webhook] Error persisting message:", saveErr);
+                persistenceErrors += 1;
+                logInboxDiagnostic("error", "webhook_persistence_failed", {
+                  organizationId: orgId,
+                  environment,
+                  wamId: msg.id,
+                  field: change.field,
+                  errorCode: extractPrismaErrorCode(saveErr),
+                  reason: "Failed to persist incoming WhatsApp message",
+                });
               }
             }
           }
@@ -725,7 +633,6 @@ export async function POST(req: NextRequest) {
                   await persistWebhookMessage({
                     wamId: msg.id,
                     orgId,
-                    orgName: resolved.name,
                     environment,
                     targetCustomerPhone,
                     contactName: `+${targetCustomerPhone}`,
@@ -737,7 +644,15 @@ export async function POST(req: NextRequest) {
                     contactTag: "WhatsApp History Sync",
                   });
                 } catch (historyErr) {
-                  console.error("[Meta Webhook] Error persisting history message:", historyErr);
+                  persistenceErrors += 1;
+                  logInboxDiagnostic("error", "webhook_history_persistence_failed", {
+                    organizationId: orgId,
+                    environment,
+                    wamId: msg.id,
+                    field: change.field,
+                    errorCode: extractPrismaErrorCode(historyErr),
+                    reason: "Failed to persist history sync message",
+                  });
                 }
               }
             }
@@ -762,13 +677,17 @@ export async function POST(req: NextRequest) {
             try {
               const existingContact = await prisma.contact.findUnique({
                 where: { phoneNumber: phoneDigits },
-                select: { id: true, organizationId: true, name: true },
+                select: { id: true, organizationId: true, name: true, environment: true },
               });
 
               if (existingContact?.organizationId && existingContact.organizationId !== orgId) {
-                console.warn(
-                  `[Meta Webhook] Skipping smb_app_state_sync for contact ${phoneDigits} belonging to another org.`
-                );
+                logInboxDiagnostic("warn", "webhook_org_mismatch", {
+                  organizationId: orgId,
+                  environment,
+                  contactId: existingContact.id,
+                  field: change.field,
+                  reason: "Skipping smb_app_state_sync for contact belonging to another organization",
+                });
                 continue;
               }
 
@@ -777,9 +696,12 @@ export async function POST(req: NextRequest) {
                   await prisma.contact.update({
                     where: { id: existingContact.id },
                     data: { status: "archived", updatedAt: new Date() },
+                    select: { id: true },
                   });
                 }
               } else if (existingContact) {
+                const nextContactEnv =
+                  existingContact.environment === "production" ? "production" : environment;
                 await prisma.contact.update({
                   where: { id: existingContact.id },
                   data: {
@@ -787,9 +709,10 @@ export async function POST(req: NextRequest) {
                     waId: phoneDigits,
                     status: "active",
                     organizationId: orgId,
-                    environment,
+                    environment: nextContactEnv,
                     updatedAt: new Date(),
                   },
+                  select: { id: true },
                 });
               } else {
                 await prisma.contact.create({
@@ -802,20 +725,37 @@ export async function POST(req: NextRequest) {
                     environment,
                     tags: "WhatsApp Business App Sync",
                   },
+                  select: { id: true },
                 });
               }
             } catch (syncErr) {
-              console.error("[Meta Webhook] Error processing smb_app_state_sync contact:", syncErr);
+              persistenceErrors += 1;
+              logInboxDiagnostic("error", "webhook_state_sync_persistence_failed", {
+                organizationId: orgId,
+                environment,
+                field: change.field,
+                errorCode: extractPrismaErrorCode(syncErr),
+                reason: "Failed to persist smb_app_state_sync contact update",
+              });
             }
           }
         }
       }
     }
 
-    // Always acknowledge 200 OK fast to Meta
+    if (persistenceErrors > 0) {
+      return NextResponse.json(
+        { status: "PERSISTENCE_ERROR", failedCount: persistenceErrors },
+        { status: 500 }
+      );
+    }
+
     return NextResponse.json({ status: "EVENT_RECEIVED" }, { status: 200 });
   } catch (error) {
-    console.error("[Meta Webhook Processing Error]:", error);
-    return NextResponse.json({ status: "ERROR_LOGGED" }, { status: 200 });
+    logInboxDiagnostic("error", "webhook_processing_error", {
+      errorCode: extractPrismaErrorCode(error),
+      reason: "Unhandled webhook processing error",
+    });
+    return NextResponse.json({ status: "ERROR_LOGGED" }, { status: 500 });
   }
 }

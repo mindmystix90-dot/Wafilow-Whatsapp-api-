@@ -20,6 +20,7 @@ import {
   Menu,
   X,
   Database,
+  Sparkles,
 } from "lucide-react";
 
 interface AdminLayoutProps {
@@ -58,6 +59,7 @@ const adminNavGroups: AdminNavGroup[] = [
     label: "Operations",
     items: [
       { href: "/admin/whatsapp", label: "WhatsApp Fleet", icon: Smartphone },
+      { href: "/admin/ai", label: "AI Controls", icon: Sparkles },
       { href: "/admin/maintenance", label: "Maintenance", icon: Wrench },
       { href: "/admin/system", label: "System Health", icon: Server },
       { href: "/admin/audit-logs", label: "Audit Logs", icon: FileClock },

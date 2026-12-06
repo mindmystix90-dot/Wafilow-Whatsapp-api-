@@ -25,6 +25,16 @@ export async function GET(req: NextRequest) {
         organizationId: orgId,
         environment,
       },
+      select: {
+        id: true,
+        name: true,
+        phoneNumber: true,
+        tags: true,
+        status: true,
+        environment: true,
+        createdAt: true,
+        updatedAt: true,
+      },
       orderBy: { updatedAt: "desc" },
     });
 
@@ -76,6 +86,7 @@ export async function POST(req: NextRequest) {
     // Check if phone number already exists in another tenant's workspace
     const existing = await prisma.contact.findUnique({
       where: { phoneNumber: norm.digits },
+      select: { id: true, organizationId: true, environment: true },
     });
 
     if (existing && existing.organizationId && existing.organizationId !== orgId) {
@@ -85,13 +96,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const nextContactEnv =
+      existing?.environment === "production" ? "production" : environment;
+
     const contact = await prisma.contact.upsert({
       where: { phoneNumber: norm.digits },
       update: {
         name: name?.trim() || undefined,
         tags: tags ? String(tags).trim() : undefined,
         organizationId: orgId,
-        environment,
+        environment: nextContactEnv,
         status: "active",
         updatedAt: new Date(),
       },
@@ -103,6 +117,18 @@ export async function POST(req: NextRequest) {
         status: "active",
         organizationId: orgId,
         environment,
+      },
+      select: {
+        id: true,
+        name: true,
+        phoneNumber: true,
+        waId: true,
+        tags: true,
+        status: true,
+        environment: true,
+        organizationId: true,
+        createdAt: true,
+        updatedAt: true,
       },
     });
 

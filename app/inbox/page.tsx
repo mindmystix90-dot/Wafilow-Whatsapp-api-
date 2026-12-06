@@ -31,6 +31,10 @@ import {
   UserCheck,
   Mic,
   Square,
+  Star,
+  ChevronLeft,
+  ChevronRight,
+  Sparkles,
 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 
@@ -63,6 +67,7 @@ interface Conversation {
   lastMessageDirection?: "inbound" | "outbound";
   time: string;
   unread: number;
+  isStarred?: boolean;
   tags: string[];
   lastInboundAt?: string | null;
   isWindowOpen?: boolean;
@@ -148,6 +153,22 @@ function InboxContent() {
 
   const [isLoadingConversations, setIsLoadingConversations] = useState(true);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [conversationsError, setConversationsError] = useState<string | null>(null);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [conversationCounts, setConversationCounts] = useState<{
+    all: number;
+    unread: number;
+    starred: number;
+  }>({ all: 0, unread: 0, starred: 0 });
+  const [page, setPage] = useState(1);
+  const [pagination, setPagination] = useState<{
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    hasMore: boolean;
+  }>({ page: 1, limit: 25, total: 0, totalPages: 1, hasMore: false });
+  const [isTogglingStar, setIsTogglingStar] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [customerWindow, setCustomerWindow] = useState<CustomerWindowInfo | null>(null);
 
@@ -200,6 +221,67 @@ function InboxContent() {
   const voiceStreamRef = useRef<MediaStream | null>(null);
   const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const voiceCancelRef = useRef<boolean>(false);
+
+  // Live Inbox AI Message Assistant (never auto-sends — agent reviews & inserts into composer)
+  const [showAiAssist, setShowAiAssist] = useState(false);
+  const [aiAssistLoading, setAiAssistLoading] = useState(false);
+  const [aiAssistAction, setAiAssistAction] = useState<string | null>(null);
+  const [aiAssistResult, setAiAssistResult] = useState<{
+    suggestion: string;
+    isSummary: boolean;
+    action: string;
+    model?: string;
+  } | null>(null);
+  const [aiAssistError, setAiAssistError] = useState<string | null>(null);
+  const [aiTranslateLang, setAiTranslateLang] = useState("English");
+
+  const runAiAssistant = async (
+    action:
+      | "generate_reply"
+      | "improve_writing"
+      | "make_professional"
+      | "make_friendly"
+      | "make_shorter"
+      | "make_detailed"
+      | "translate"
+      | "fix_grammar"
+      | "summarize_conversation"
+      | "suggest_next_response"
+  ) => {
+    if (!selectedId || aiAssistLoading) return;
+    setAiAssistLoading(true);
+    setAiAssistAction(action);
+    setAiAssistError(null);
+    setAiAssistResult(null);
+    try {
+      const res = await fetch("/api/ai/inbox-assist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contactId: selectedId,
+          environment,
+          action,
+          draftText: inputText,
+          targetLanguage: action === "translate" ? aiTranslateLang : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setAiAssistError(data.error || "AI assistant could not generate a suggestion.");
+      } else {
+        setAiAssistResult({
+          suggestion: data.suggestion || "",
+          isSummary: Boolean(data.isSummary),
+          action: data.action,
+          model: data.model,
+        });
+      }
+    } catch {
+      setAiAssistError("Network error contacting AI assistant.");
+    } finally {
+      setAiAssistLoading(false);
+    }
+  };
 
   const stopVoiceTracks = useCallback(() => {
     if (voiceTimerRef.current) {
@@ -382,36 +464,81 @@ function InboxContent() {
     }
   }, []);
 
-  // 1. Fetch Conversations from Database for current environment & assigned agent filter
+  // 1. Fetch Conversations from Database for current environment, tab, search, assignee & page
   const fetchConversations = useCallback(
     async (isInitial = false) => {
+      if (isInitial) {
+        setIsLoadingConversations(true);
+      }
       try {
-        const params = new URLSearchParams({ environment });
+        const params = new URLSearchParams({
+          environment,
+          page: String(page),
+          limit: "25",
+        });
         if (agentFilter && agentFilter !== "all") {
           params.set("assignedTo", agentFilter);
+        }
+        if (activeTab && activeTab !== "all" && activeTab !== "assigned") {
+          params.set("tab", activeTab);
+        }
+        if (searchQuery.trim()) {
+          params.set("search", searchQuery.trim());
         }
         const res = await fetch(`/api/whatsapp/conversations?${params.toString()}`, {
           cache: "no-store",
         });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.success) {
-            setConversations(data.conversations || []);
-            if (isInitial && data.conversations?.length > 0) {
-              // On desktop, auto-select first conversation
-              if (typeof window !== "undefined" && window.innerWidth >= 768) {
-                setSelectedId((curr) => curr || data.conversations[0].id);
-              }
-            }
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setConversationsError(
+            data?.error ||
+              (res.status === 401
+                ? "Your session expired. Please sign in again."
+                : "Unable to load conversations from the server. Please try again.")
+          );
+          return;
+        }
+
+        setConversationsError(null);
+        const list: Conversation[] = Array.isArray(data.conversations) ? data.conversations : [];
+        setConversations(list);
+        if (data.counts) {
+          setConversationCounts({
+            all: Number(data.counts.all ?? list.length),
+            unread: Number(data.counts.unread ?? 0),
+            starred: Number(data.counts.starred ?? 0),
+          });
+        } else {
+          setConversationCounts({
+            all: list.length,
+            unread: list.filter((c) => c.unread > 0).length,
+            starred: list.filter((c) => c.isStarred || c.tags?.includes("Starred")).length,
+          });
+        }
+        if (data.pagination) {
+          setPagination({
+            page: Number(data.pagination.page ?? page),
+            limit: Number(data.pagination.limit ?? 25),
+            total: Number(data.pagination.total ?? list.length),
+            totalPages: Number(data.pagination.totalPages ?? 1),
+            hasMore: Boolean(data.pagination.hasMore),
+          });
+        }
+
+        if (isInitial && list.length > 0) {
+          // On desktop, auto-select first conversation
+          if (typeof window !== "undefined" && window.innerWidth >= 768) {
+            setSelectedId((curr) => curr || list[0].id);
           }
         }
       } catch (err) {
         console.error("Error fetching conversations:", err);
+        setConversationsError("Network error while loading conversations. Check your connection and retry.");
       } finally {
         if (isInitial) setIsLoadingConversations(false);
       }
     },
-    [environment, agentFilter]
+    [environment, agentFilter, activeTab, searchQuery, page]
   );
 
   // 2. Fetch Messages for Selected Conversation in current environment
@@ -421,23 +548,28 @@ function InboxContent() {
         `/api/whatsapp/messages?contactId=${encodeURIComponent(contactId)}&environment=${environment}`,
         { cache: "no-store" }
       );
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          setMessages(data.messages || []);
-          if (data.customerWindow) {
-            setCustomerWindow(data.customerWindow);
-          }
-          if (isInitial) {
-            // Force scroll to bottom on initial load
-            setTimeout(() => scrollToBottom(true), 50);
-          } else {
-            scrollToBottom(false);
-          }
-        }
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        setMessagesError(
+          data?.error || "Unable to load messages for this conversation. Please try again."
+        );
+        return;
+      }
+
+      setMessagesError(null);
+      setMessages(Array.isArray(data.messages) ? data.messages : []);
+      if (data.customerWindow) {
+        setCustomerWindow(data.customerWindow);
+      }
+      if (isInitial) {
+        // Force scroll to bottom on initial load
+        setTimeout(() => scrollToBottom(true), 50);
+      } else {
+        scrollToBottom(false);
       }
     } catch (err) {
       console.error("Error fetching messages:", err);
+      setMessagesError("Network error while loading messages. Please retry.");
     } finally {
       if (isInitial) setIsLoadingMessages(false);
     }
@@ -642,6 +774,70 @@ function InboxContent() {
       setAssignmentNotice("Network error");
     } finally {
       setIsAssigningAgent(false);
+    }
+  };
+
+  // Toggle Starred flag for the active conversation
+  const handleToggleStar = async (conv: Conversation) => {
+    if (isTogglingStar) return;
+    const currentlyStarred = Boolean(conv.isStarred || conv.tags?.some((t) => t.toLowerCase() === "starred"));
+    const nextStarred = !currentlyStarred;
+    setIsTogglingStar(true);
+    try {
+      const res = await fetch("/api/whatsapp/conversations", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contactId: conv.id,
+          starred: nextStarred,
+          environment,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conv.id
+              ? {
+                  ...c,
+                  isStarred: nextStarred,
+                  tags: Array.isArray(data.tags) ? data.tags : c.tags,
+                }
+              : c
+          )
+        );
+        fetchConversations(false);
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setIsTogglingStar(false);
+    }
+  };
+
+  // Select a conversation and mark its unread inbound messages as read
+  const handleSelectConversation = (conv: Conversation) => {
+    setSelectedId(conv.id);
+    setMessagesError(null);
+    setAiAssistResult(null);
+    setAiAssistError(null);
+    if (conv.unread > 0) {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === conv.id ? { ...c, unread: 0 } : c))
+      );
+      setConversationCounts((prev) => ({
+        ...prev,
+        unread: Math.max(0, prev.unread - 1),
+      }));
+      fetch("/api/whatsapp/conversations", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contactId: conv.id,
+          markRead: true,
+          environment,
+        }),
+      }).catch(() => {});
     }
   };
 
@@ -1037,8 +1233,10 @@ function InboxContent() {
                 onClick={() => {
                   if (environment !== "production") {
                     setEnvironment("production");
+                    setPage(1);
                     setSelectedId(null);
                     setMessages([]);
+                    setMessagesError(null);
                   }
                 }}
                 className={`py-1.5 px-2 rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer text-[11px] ${
@@ -1056,8 +1254,10 @@ function InboxContent() {
                 onClick={() => {
                   if (environment !== "sandbox") {
                     setEnvironment("sandbox");
+                    setPage(1);
                     setSelectedId(null);
                     setMessages([]);
+                    setMessagesError(null);
                   }
                 }}
                 className={`py-1.5 px-2 rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer text-[11px] ${
@@ -1074,34 +1274,43 @@ function InboxContent() {
             {/* Filter Pills */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none text-xs">
               <button
-                onClick={() => setActiveTab("all")}
+                onClick={() => {
+                  setActiveTab("all");
+                  setPage(1);
+                }}
                 className={`px-3 py-1 rounded-full font-semibold whitespace-nowrap transition-all cursor-pointer ${
                   activeTab === "all"
                     ? "bg-[#5938F5] text-white shadow-xs"
                     : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200"
                 }`}
               >
-                All ({conversations.length})
+                All ({conversationCounts.all})
               </button>
               <button
-                onClick={() => setActiveTab("unread")}
+                onClick={() => {
+                  setActiveTab("unread");
+                  setPage(1);
+                }}
                 className={`px-3 py-1 rounded-full font-semibold whitespace-nowrap transition-all cursor-pointer ${
                   activeTab === "unread"
                     ? "bg-[#5938F5] text-white shadow-xs"
                     : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200"
                 }`}
               >
-                Unread ({conversations.filter((c) => c.unread > 0).length})
+                Unread ({conversationCounts.unread})
               </button>
               <button
-                onClick={() => setActiveTab("starred")}
+                onClick={() => {
+                  setActiveTab("starred");
+                  setPage(1);
+                }}
                 className={`px-3 py-1 rounded-full font-semibold whitespace-nowrap transition-all cursor-pointer ${
                   activeTab === "starred"
                     ? "bg-[#5938F5] text-white shadow-xs"
                     : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200"
                 }`}
               >
-                Starred
+                Starred{conversationCounts.starred > 0 ? ` (${conversationCounts.starred})` : ""}
               </button>
             </div>
 
@@ -1112,7 +1321,10 @@ function InboxContent() {
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setPage(1);
+                  }}
                   placeholder="Search chats by name or phone..."
                   className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#5938F5]/20 focus:border-[#5938F5]"
                 />
@@ -1122,7 +1334,10 @@ function InboxContent() {
                 <UserCheck className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 <select
                   value={agentFilter}
-                  onChange={(e) => setAgentFilter(e.target.value)}
+                  onChange={(e) => {
+                    setAgentFilter(e.target.value);
+                    setPage(1);
+                  }}
                   aria-label="Filter conversations by assigned agent"
                   className="flex-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-[#5938F5]"
                 >
@@ -1139,12 +1354,46 @@ function InboxContent() {
             </div>
           </div>
 
+          {/* Inline refresh error banner when cached conversations exist */}
+          {conversationsError && conversations.length > 0 && (
+            <div className="px-3 py-2 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-[11px] flex items-center justify-between gap-2">
+              <span className="truncate">{conversationsError}</span>
+              <button
+                type="button"
+                onClick={() => fetchConversations(true)}
+                className="font-semibold underline shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {/* Conversation items list */}
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60">
             {isLoadingConversations ? (
               <div className="p-8 text-center text-slate-400 flex flex-col items-center justify-center h-full">
                 <Loader2 className="w-6 h-6 animate-spin text-[#5938F5] mb-2" />
                 <span className="text-xs">Loading WhatsApp chats...</span>
+              </div>
+            ) : conversationsError && conversations.length === 0 ? (
+              <div className="p-6 text-center flex flex-col items-center justify-center h-full space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 flex items-center justify-center text-rose-600">
+                  <AlertCircle className="w-6 h-6" />
+                </div>
+                <div className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
+                  Unable to Load Conversations
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-[240px] leading-relaxed">
+                  {conversationsError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => fetchConversations(true)}
+                  className="mt-1 inline-flex items-center gap-1.5 py-2 px-4 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] text-white text-xs font-semibold shadow-xs transition-all cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
+                </button>
               </div>
             ) : filteredConversations.length === 0 ? (
               <div className="p-6 text-center text-slate-500 dark:text-slate-400 flex flex-col items-center justify-center h-full space-y-3">
@@ -1155,7 +1404,9 @@ function InboxContent() {
                   No Conversations
                 </div>
                 <p className="text-xs text-slate-400 max-w-[220px] leading-relaxed">
-                  Incoming WhatsApp messages or outbound template pings will appear here.
+                  {searchQuery.trim() || activeTab !== "all" || agentFilter !== "all"
+                    ? "No conversations match your current search or filter."
+                    : "Incoming WhatsApp messages or outbound template pings will appear here."}
                 </p>
                 <button
                   onClick={() => setShowNewChat(true)}
@@ -1167,10 +1418,11 @@ function InboxContent() {
             ) : (
               filteredConversations.map((c) => {
                 const isSelected = c.id === selectedId;
+                const starred = Boolean(c.isStarred || c.tags?.some((t) => t.toLowerCase() === "starred"));
                 return (
                   <button
                     key={c.id}
-                    onClick={() => setSelectedId(c.id)}
+                    onClick={() => handleSelectConversation(c)}
                     className={`w-full text-left p-3.5 flex items-start gap-3 transition-all cursor-pointer ${
                       isSelected
                         ? "bg-slate-100/90 dark:bg-[#1a233b] border-l-4 border-[#5938F5]"
@@ -1186,8 +1438,11 @@ function InboxContent() {
 
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-xs sm:text-sm truncate text-slate-900 dark:text-white">
-                          {c.name}
+                        <span className="font-bold text-xs sm:text-sm truncate text-slate-900 dark:text-white flex items-center gap-1">
+                          <span className="truncate">{c.name}</span>
+                          {starred && (
+                            <Star className="w-3 h-3 text-amber-500 fill-amber-400 shrink-0" />
+                          )}
                         </span>
                         <span className="text-[10px] text-slate-400 shrink-0 font-medium ml-2">
                           {c.time}
@@ -1222,6 +1477,33 @@ function InboxContent() {
               })
             )}
           </div>
+
+          {/* Pagination Footer */}
+          {pagination.totalPages > 1 && (
+            <div className="px-3 py-2 border-t border-slate-200/80 dark:border-slate-800/80 bg-white dark:bg-[#111827] flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
+              <button
+                type="button"
+                disabled={pagination.page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                Prev
+              </button>
+              <span className="font-medium tabular-nums">
+                Page {pagination.page} of {pagination.totalPages} ({pagination.total})
+              </span>
+              <button
+                type="button"
+                disabled={!pagination.hasMore}
+                onClick={() => setPage((p) => p + 1)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                Next
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* ===================== CENTER PANE: ACTIVE CHAT CONVERSATION ===================== */}
@@ -1289,8 +1571,32 @@ function InboxContent() {
                   </div>
                 </div>
 
-                {/* Right Action Icons (Supported call & info triggers) */}
+                {/* Right Action Icons (Star, call & info triggers) */}
                 <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={isTogglingStar}
+                    onClick={() => handleToggleStar(activeConv)}
+                    aria-label={
+                      activeConv.isStarred || activeConv.tags?.some((t) => t.toLowerCase() === "starred")
+                        ? "Unstar Conversation"
+                        : "Star Conversation"
+                    }
+                    title={
+                      activeConv.isStarred || activeConv.tags?.some((t) => t.toLowerCase() === "starred")
+                        ? "Remove from Starred"
+                        : "Star conversation"
+                    }
+                    className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Star
+                      className={`w-4 h-4 ${
+                        activeConv.isStarred || activeConv.tags?.some((t) => t.toLowerCase() === "starred")
+                          ? "text-amber-500 fill-amber-400"
+                          : ""
+                      }`}
+                    />
+                  </button>
                   <a
                     href={`tel:${activeConv.rawPhone}`}
                     aria-label="Call Contact"
@@ -1390,6 +1696,31 @@ function InboxContent() {
                     <Loader2 className="w-6 h-6 animate-spin text-[#5938F5]" />
                     <span className="text-xs text-slate-400 mt-2">Loading messages...</span>
                   </div>
+                ) : messagesError && messages.length === 0 ? (
+                  <div className="py-16 text-center space-y-3">
+                    <div className="w-12 h-12 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 mx-auto flex items-center justify-center text-rose-600 shadow-xs">
+                      <AlertCircle className="w-6 h-6" />
+                    </div>
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Unable to Load Messages
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
+                      {messagesError}
+                    </p>
+                    {selectedId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsLoadingMessages(true);
+                          fetchMessages(selectedId, true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] text-white text-xs font-semibold shadow-xs cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Retry
+                      </button>
+                    )}
+                  </div>
                 ) : messages.length === 0 ? (
                   <div className="py-16 text-center text-slate-400 space-y-2">
                     <div className="w-12 h-12 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 mx-auto flex items-center justify-center text-slate-400 shadow-xs">
@@ -1403,7 +1734,22 @@ function InboxContent() {
                     </p>
                   </div>
                 ) : (
-                  messages.map((m) => {
+                  <>
+                    {messagesError && (
+                      <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between gap-2">
+                        <span>{messagesError}</span>
+                        {selectedId && (
+                          <button
+                            type="button"
+                            onClick={() => fetchMessages(selectedId, false)}
+                            className="font-semibold underline cursor-pointer shrink-0"
+                          >
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {messages.map((m) => {
                     const isAgent = m.sender === "agent";
                     const isFailed = m.status === "failed";
 
@@ -1607,7 +1953,8 @@ function InboxContent() {
                         )}
                       </div>
                     );
-                  })
+                  })}
+                  </>
                 )}
               </div>
 
@@ -1767,10 +2114,155 @@ function InboxContent() {
                   </div>
                 )}
 
+                {showAiAssist && selectedId && (
+                  <div className="max-w-4xl mx-auto mb-2.5 p-3 rounded-2xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/70 dark:bg-violet-950/30 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-violet-800 dark:text-violet-300">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>AI Message Assistant</span>
+                        <span className="text-[10px] font-medium text-violet-600/80 dark:text-violet-400">
+                          (Review before sending — never auto-sends)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowAiAssist(false)}
+                        className="p-1 rounded-lg text-violet-500 hover:bg-violet-100 dark:hover:bg-violet-900/40 cursor-pointer"
+                        aria-label="Close AI assistant"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          ["generate_reply", "Generate Reply"],
+                          ["suggest_next_response", "Suggest Next"],
+                          ["summarize_conversation", "Summarize Chat"],
+                          ["improve_writing", "Improve Writing"],
+                          ["make_professional", "Professional"],
+                          ["make_friendly", "Friendly"],
+                          ["make_shorter", "Shorter"],
+                          ["make_detailed", "Detailed"],
+                          ["fix_grammar", "Fix Grammar"],
+                        ] as const
+                      ).map(([actId, label]) => (
+                        <button
+                          key={actId}
+                          type="button"
+                          disabled={aiAssistLoading}
+                          onClick={() => runAiAssistant(actId)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
+                            aiAssistAction === actId && aiAssistLoading
+                              ? "bg-violet-600 text-white border-violet-600"
+                              : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-violet-200/80 dark:border-violet-800 hover:bg-violet-100 dark:hover:bg-violet-900/50"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+
+                      <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 border border-violet-200/80 dark:border-violet-800 rounded-lg px-1.5 py-0.5">
+                        <select
+                          value={aiTranslateLang}
+                          onChange={(e) => setAiTranslateLang(e.target.value)}
+                          className="text-[11px] bg-transparent text-slate-700 dark:text-slate-200 focus:outline-none"
+                          aria-label="Translate target language"
+                        >
+                          <option value="English">English</option>
+                          <option value="Hindi">Hindi</option>
+                          <option value="Spanish">Spanish</option>
+                          <option value="French">French</option>
+                          <option value="Arabic">Arabic</option>
+                          <option value="German">German</option>
+                          <option value="Portuguese">Portuguese</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={aiAssistLoading}
+                          onClick={() => runAiAssistant("translate")}
+                          className="px-2 py-0.5 rounded bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                        >
+                          Translate
+                        </button>
+                      </div>
+                    </div>
+
+                    {aiAssistLoading && (
+                      <div className="flex items-center gap-2 text-xs text-violet-700 dark:text-violet-300 py-1">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Generating with AI...</span>
+                      </div>
+                    )}
+
+                    {aiAssistError && (
+                      <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+                        {aiAssistError}
+                      </div>
+                    )}
+
+                    {aiAssistResult && (
+                      <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-violet-200 dark:border-violet-800 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
+                            {aiAssistResult.isSummary ? "Conversation Summary" : "Suggested Draft"}
+                          </span>
+                          {aiAssistResult.model && (
+                            <span className="text-[10px] text-slate-400">{aiAssistResult.model}</span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                          {aiAssistResult.suggestion}
+                        </p>
+                        <div className="flex items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setAiAssistResult(null)}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                          {!aiAssistResult.isSummary && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInputText(aiAssistResult.suggestion);
+                                setAiAssistResult(null);
+                                setShowAiAssist(false);
+                                setTimeout(() => textareaRef.current?.focus(), 30);
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[#5938F5] hover:bg-[#4d2ee0] text-white text-[11px] font-semibold cursor-pointer"
+                            >
+                              <Check className="w-3 h-3" />
+                              Use in Composer
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <form
                   onSubmit={(e) => handleSendMessage(e)}
                   className="flex items-end gap-2 max-w-4xl mx-auto"
                 >
+                  <button
+                    type="button"
+                    disabled={isSending || isRecordingVoice}
+                    onClick={() => setShowAiAssist((prev) => !prev)}
+                    title="AI Message Assistant"
+                    aria-label="Open AI Message Assistant"
+                    className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 ${
+                      showAiAssist
+                        ? "border-violet-400 bg-violet-600 text-white hover:bg-violet-700"
+                        : "border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/40 hover:bg-violet-100 text-violet-700 dark:text-violet-300"
+                    }`}
+                  >
+                    <Sparkles className="w-4 h-4" />
+                  </button>
+
                   <button
                     type="button"
                     disabled={isSending || isRecordingVoice || (activeWindow !== null && !activeWindow.isOpen)}

@@ -93,6 +93,11 @@ model Organization {
   automationExecutions AutomationExecution[]
   mediaAssets          MediaAsset[]
   teamInvites          TeamInvite[]
+  aiConfiguration      AIConfiguration?
+  aiUsages             AIUsage[]
+  aiKnowledgeDocuments AIKnowledgeDocument[]
+  aiKnowledgeEntries   AIKnowledgeEntry[]
+  aiConversationStates AIConversationState[]
 
   @@index([status])
   @@index([planTier])
@@ -153,8 +158,9 @@ model Contact {
   status         String         @default("active")
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @default(now()) @updatedAt
-  messages       Message[]
-  conversations  Conversation[]
+  messages             Message[]
+  conversations        Conversation[]
+  aiConversationStates AIConversationState[]
 
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
 
@@ -475,6 +481,126 @@ model AutomationExecution {
   @@index([organizationId, createdAt(sort: Desc)])
   @@index([organizationId, status])
 }
+
+model AIConfiguration {
+  id                    String   @id @default(cuid())
+  organizationId        String   @unique
+  enabled               Boolean  @default(false)
+  provider              String   @default("gemini") // "gemini" | "openai"
+  model                 String   @default("gemini-4-hydrogen")
+  monthlyTokenLimit     Int      @default(500000)
+  monthlyRequestLimit   Int      @default(2000)
+  chatbotEnabled        Boolean  @default(false)
+  assistantName         String   @default("Wafilow Assistant")
+  personality           String   @default("Helpful, concise, and polite customer support specialist.")
+  language              String   @default("English")
+  tone                  String   @default("friendly") // "professional" | "friendly" | "concise" | "formal"
+  businessDescription   String?
+  policies              String?
+  productsServices      String?
+  fallbackResponse      String   @default("Thank you for your message! Our team will get back to you shortly.")
+  handoffEnabled        Boolean  @default(true)
+  handoffKeywords       String   @default("human,agent,support,representative,manager,talk to someone")
+  handoffMessage        String   @default("I am connecting you to a human team member right away.")
+  answerMode            String   @default("all_messages") // "all_messages" | "unassigned_only" | "outside_hours_only"
+  operatingHours        String   @default("Mon-Fri 09:00-18:00")
+  timezone              String   @default("UTC")
+  allowedBehavior       String   @default("Answer strictly based on the business profile and knowledge base. Never invent prices, policies, or order statuses.")
+  templateOutsideWindow String?
+  updatedBy             String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([enabled, chatbotEnabled])
+}
+
+model AIUsage {
+  id               String   @id @default(cuid())
+  organizationId   String
+  userId           String?
+  feature          String   // "chatbot" | "chatbot_test" | "automation_builder" | "automation_action" | "inbox_assistant"
+  provider         String   // "gemini" | "openai"
+  model            String
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  totalTokens      Int      @default(0)
+  estimatedCostUsd Float    @default(0)
+  latencyMs        Int      @default(0)
+  status           String   @default("success") // "success" | "error" | "timeout" | "rate_limited" | "limit_exceeded"
+  errorCode        String?
+  createdAt        DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@index([organizationId, feature, createdAt(sort: Desc)])
+  @@index([provider, createdAt(sort: Desc)])
+  @@index([status])
+}
+
+model AIKnowledgeDocument {
+  id             String   @id @default(cuid())
+  organizationId String
+  title          String
+  category       String   @default("General")
+  content        String
+  isActive       Boolean  @default(true)
+  createdBy      String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  entries      AIKnowledgeEntry[]
+
+  @@index([organizationId, isActive])
+  @@index([organizationId, updatedAt(sort: Desc)])
+}
+
+model AIKnowledgeEntry {
+  id             String   @id @default(cuid())
+  organizationId String
+  documentId     String?
+  question       String
+  answer         String
+  keywords       String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  document     AIKnowledgeDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, isActive])
+  @@index([documentId])
+}
+
+model AIConversationState {
+  id                        String    @id @default(cuid())
+  organizationId            String
+  contactId                 String
+  environment               String    @default("production")
+  handoffActive             Boolean   @default(false)
+  handoffReason             String?
+  handoffAt                 DateTime?
+  optedOut                  Boolean   @default(false)
+  lastProcessedInboundWamId String?
+  lastBotReplyWamId         String?
+  lastIntent                String?
+  lastSentiment             String?
+  leadQualification         String?
+  createdAt                 DateTime  @default(now())
+  updatedAt                 DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact      Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, contactId, environment])
+  @@index([organizationId, handoffActive])
+  @@index([contactId])
+}
+
 
 
 

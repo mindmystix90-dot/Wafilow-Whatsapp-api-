@@ -1,11 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { validateEnvironment, WhatsAppEnvironment, calculateCustomerWindow } from "@/lib/whatsapp";
+import { validateEnvironment, WhatsAppEnvironment } from "@/lib/whatsapp";
 import { requireActiveUserSession, handleAuthError } from "@/lib/admin-auth";
 import { dispatchAutomationEvent } from "@/lib/automation-engine";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
+import {
+  InboxTabFilter,
+  listInboxConversations,
+  logInboxDiagnostic,
+  extractPrismaErrorCode,
+} from "@/lib/inbox-service";
 
 export const dynamic = "force-dynamic";
+
+const VALID_TABS = new Set<InboxTabFilter>(["all", "unread", "starred", "archived"]);
 
 export async function GET(req: NextRequest) {
   try {
@@ -14,193 +22,43 @@ export async function GET(req: NextRequest) {
 
     const { searchParams } = new URL(req.url);
     const rawEnv = searchParams.get("environment") || "production";
-    const assignedToFilter = (searchParams.get("assignedTo") || "all").trim();
+    const assignedTo = (searchParams.get("assignedTo") || "all").trim();
+    const rawTab = (searchParams.get("tab") || "all").trim().toLowerCase() as InboxTabFilter;
+    const tab: InboxTabFilter = VALID_TABS.has(rawTab) ? rawTab : "all";
+    const search = (searchParams.get("search") || "").trim();
+    const page = Number(searchParams.get("page") || "1");
+    const limit = Number(searchParams.get("limit") || "50");
 
     let environment: WhatsAppEnvironment = "production";
     try {
       environment = validateEnvironment(rawEnv);
     } catch {
+      logInboxDiagnostic("warn", "conversations_invalid_environment", {
+        organizationId: orgId,
+        environment: rawEnv,
+        reason: "Invalid environment parameter; defaulting to production",
+      });
       environment = "production";
     }
 
-    // Fetch contacts strictly for this customer's organization and environment
-    const contacts = await prisma.contact.findMany({
-      where: {
-        organizationId: orgId,
-        environment,
-      },
-      include: {
-        messages: {
-          // Select only inbox preview fields. The production DB may be one
-          // additive migration behind and not yet have the optional media columns.
-          // Selecting the whole Message model makes Prisma request every column
-          // (including mediaAssetId) and breaks the entire inbox with P2022.
-          where: { environment },
-          orderBy: { timestamp: "desc" },
-          take: 1,
-          select: {
-            id: true,
-            content: true,
-            timestamp: true,
-            status: true,
-            direction: true,
-          },
-        },
-        _count: {
-          select: {
-            messages: {
-              where: {
-                direction: "inbound",
-                environment,
-                status: { not: "read" },
-              },
-            },
-          },
-        },
-      },
-      orderBy: { updatedAt: "desc" },
+    const result = await listInboxConversations({
+      organizationId: orgId,
+      userId: sessionUser.userId,
+      environment,
+      assignedTo,
+      tab,
+      search,
+      page,
+      limit,
     });
-
-    const contactIds = contacts.map((c) => c.id);
-
-    // Load Conversation records for assigned agent lookup (safe fallback if column not migrated yet)
-    const assignmentMap = new Map<
-      string,
-      {
-        conversationId: string;
-        assignedUserId: string | null;
-        assignedUserName: string | null;
-        assignedUserEmail: string | null;
-      }
-    >();
-
-    if (contactIds.length > 0) {
-      try {
-        const convRows = await prisma.conversation.findMany({
-          where: {
-            contactId: { in: contactIds },
-            organizationId: orgId,
-            environment,
-          },
-          select: {
-            id: true,
-            contactId: true,
-            assignedUserId: true,
-          },
-        });
-
-        const assigneeIds = Array.from(
-          new Set(convRows.map((r) => r.assignedUserId).filter((id): id is string => Boolean(id)))
-        );
-
-        const assigneeLookup = new Map<string, { name: string | null; email: string | null }>();
-        if (assigneeIds.length > 0) {
-          const users = await prisma.user.findMany({
-            where: { id: { in: assigneeIds }, organizationId: orgId },
-            select: { id: true, name: true, email: true },
-          });
-          for (const u of users) {
-            assigneeLookup.set(u.id, { name: u.name, email: u.email });
-          }
-        }
-
-        for (const row of convRows) {
-          const assignee = row.assignedUserId ? assigneeLookup.get(row.assignedUserId) : null;
-          assignmentMap.set(row.contactId, {
-            conversationId: row.id,
-            assignedUserId: row.assignedUserId ?? null,
-            assignedUserName: assignee?.name ?? null,
-            assignedUserEmail: assignee?.email ?? null,
-          });
-        }
-      } catch (convErr) {
-        if (!isMissingTableOrColumnError(convErr)) {
-          console.warn("[Conversations] Assignment lookup warning:", convErr);
-        }
-      }
-    }
-
-    // Compute 24-hour customer service window strictly from latest INBOUND messages
-    let inboundMap = new Map<string, Date>();
-    if (contactIds.length > 0) {
-      try {
-        const latestInbounds = await prisma.message.findMany({
-          where: {
-            contactId: { in: contactIds },
-            direction: "inbound",
-            environment,
-          },
-          orderBy: { timestamp: "desc" },
-          distinct: ["contactId"],
-          select: {
-            contactId: true,
-            timestamp: true,
-          },
-        });
-        inboundMap = new Map(latestInbounds.map((m) => [m.contactId, m.timestamp]));
-      } catch (inboundErr) {
-        console.warn("[Conversations] Notice querying latest inbounds (falling back):", inboundErr);
-      }
-    }
-
-    let conversations = contacts.map((c) => {
-      const latestMsg = c.messages[0];
-      const tagsArray = c.tags
-        ? c.tags.split(",").map((t) => t.trim()).filter(Boolean)
-        : [environment === "sandbox" ? "Sandbox Test" : "WhatsApp"];
-
-      let formattedTime = "";
-      if (latestMsg?.timestamp) {
-        const d = new Date(latestMsg.timestamp);
-        const now = new Date();
-        if (d.toDateString() === now.toDateString()) {
-          formattedTime = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-        } else {
-          formattedTime = d.toLocaleDateString([], { month: "short", day: "numeric" });
-        }
-      }
-
-      const lastInboundTimestamp = inboundMap.get(c.id) || null;
-      const windowStatus = calculateCustomerWindow(lastInboundTimestamp);
-      const assignment = assignmentMap.get(c.id);
-
-      return {
-        id: c.id,
-        conversationId: assignment?.conversationId ?? null,
-        name: c.name || `+${c.phoneNumber}`,
-        phone: c.phoneNumber.startsWith("+") ? c.phoneNumber : `+${c.phoneNumber}`,
-        rawPhone: c.phoneNumber,
-        lastMessage: latestMsg?.content || (environment === "sandbox" ? "Sandbox contact created" : "No messages yet"),
-        lastMessageStatus: latestMsg?.status || "delivered",
-        lastMessageDirection: latestMsg?.direction || "inbound",
-        time: formattedTime,
-        unread: c._count?.messages || 0,
-        tags: tagsArray,
-        environment: c.environment,
-        updatedAt: c.updatedAt,
-        lastInboundAt: lastInboundTimestamp ? lastInboundTimestamp.toISOString() : null,
-        isWindowOpen: windowStatus.isOpen,
-        windowExpiresAt: windowStatus.expiresAt ? windowStatus.expiresAt.toISOString() : null,
-        remainingHours: windowStatus.remainingHours,
-        remainingMinutes: windowStatus.remainingMinutes,
-        assignedUserId: assignment?.assignedUserId ?? null,
-        assignedUserName: assignment?.assignedUserName ?? null,
-        assignedUserEmail: assignment?.assignedUserEmail ?? null,
-      };
-    });
-
-    if (assignedToFilter === "unassigned") {
-      conversations = conversations.filter((c) => !c.assignedUserId);
-    } else if (assignedToFilter === "me") {
-      conversations = conversations.filter((c) => c.assignedUserId === sessionUser.userId);
-    } else if (assignedToFilter && assignedToFilter !== "all") {
-      conversations = conversations.filter((c) => c.assignedUserId === assignedToFilter);
-    }
 
     return NextResponse.json({
       success: true,
-      environment,
-      conversations,
+      environment: result.environment,
+      conversations: result.conversations,
+      counts: result.counts,
+      pagination: result.pagination,
+      assignmentSupported: result.assignmentSupported,
     });
   } catch (error: unknown) {
     return handleAuthError(error);
@@ -209,8 +67,10 @@ export async function GET(req: NextRequest) {
 
 /**
  * PATCH /api/whatsapp/conversations
- * Assigns a conversation to a workspace team member (or unassigns when assignedUserId is null)
- * and dispatches the tenant-scoped `conversation_assigned` automation trigger.
+ * Supports:
+ * - Assigning/unassigning a conversation to a workspace team member (`assignedUserId`)
+ * - Starring/unstarring a conversation (`starred: boolean`)
+ * - Marking inbound messages as read (`markRead: true`)
  */
 export async function PATCH(req: NextRequest) {
   try {
@@ -219,12 +79,6 @@ export async function PATCH(req: NextRequest) {
 
     const body = await req.json().catch(() => ({}));
     const contactId = typeof body.contactId === "string" ? body.contactId.trim() : "";
-    const assignedUserId =
-      body.assignedUserId === null || body.assignedUserId === ""
-        ? null
-        : typeof body.assignedUserId === "string"
-        ? body.assignedUserId.trim()
-        : undefined;
 
     let environment: WhatsAppEnvironment = "production";
     try {
@@ -233,21 +87,97 @@ export async function PATCH(req: NextRequest) {
       environment = "production";
     }
 
-    if (!contactId || assignedUserId === undefined) {
+    if (!contactId) {
       return NextResponse.json(
-        { success: false, error: "contactId and assignedUserId (string or null) are required." },
+        { success: false, error: "contactId is required." },
         { status: 400 }
       );
     }
 
     const contact = await prisma.contact.findFirst({
       where: { id: contactId, organizationId: orgId },
-      select: { id: true },
+      select: { id: true, tags: true },
     });
     if (!contact) {
+      logInboxDiagnostic("warn", "conversation_patch_contact_not_found", {
+        organizationId: orgId,
+        contactId,
+        environment,
+        reason: "Contact not found or belongs to another organization",
+      });
       return NextResponse.json(
         { success: false, error: "Contact not found in your workspace." },
         { status: 404 }
+      );
+    }
+
+    // 1. Mark unread inbound messages as read
+    if (body.markRead === true) {
+      try {
+        const updated = await prisma.message.updateMany({
+          where: {
+            contactId: contact.id,
+            organizationId: orgId,
+            environment,
+            direction: "inbound",
+            status: { not: "read" },
+          },
+          data: { status: "read" },
+        });
+        return NextResponse.json({
+          success: true,
+          markedRead: updated.count,
+        });
+      } catch (err) {
+        logInboxDiagnostic("error", "conversation_mark_read_failed", {
+          organizationId: orgId,
+          contactId: contact.id,
+          environment,
+          errorCode: extractPrismaErrorCode(err),
+          reason: "Failed to mark inbound messages as read",
+        });
+        throw err;
+      }
+    }
+
+    // 2. Toggle Starred state via Contact.tags (works on all schema versions)
+    if (typeof body.starred === "boolean") {
+      const existingTags = (contact.tags || "")
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const withoutStar = existingTags.filter((t) => t.toLowerCase() !== "starred");
+      const nextTags = body.starred ? [...withoutStar, "Starred"] : withoutStar;
+
+      await prisma.contact.update({
+        where: { id: contact.id },
+        data: { tags: nextTags.join(", ") || null },
+        select: { id: true },
+      });
+
+      return NextResponse.json({
+        success: true,
+        starred: body.starred,
+        tags: nextTags,
+        message: body.starred ? "Conversation starred." : "Conversation unstarred.",
+      });
+    }
+
+    // 3. Assign or unassign a workspace agent
+    const assignedUserId =
+      body.assignedUserId === null || body.assignedUserId === ""
+        ? null
+        : typeof body.assignedUserId === "string"
+        ? body.assignedUserId.trim()
+        : undefined;
+
+    if (assignedUserId === undefined) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Provide assignedUserId (string or null), starred (boolean), or markRead (true).",
+        },
+        { status: 400 }
       );
     }
 
@@ -274,15 +204,31 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    let conversation = await prisma.conversation
-      .findFirst({
+    let conversation: { id: string; assignedUserId: string | null } | null = null;
+    try {
+      conversation = await prisma.conversation.findFirst({
         where: { contactId: contact.id, organizationId: orgId, environment },
         select: { id: true, assignedUserId: true },
-      })
-      .catch((err) => {
-        if (isMissingTableOrColumnError(err)) return null;
-        throw err;
       });
+    } catch (err) {
+      if (isMissingTableOrColumnError(err)) {
+        logInboxDiagnostic("warn", "conversation_assignment_column_missing", {
+          organizationId: orgId,
+          contactId: contact.id,
+          environment,
+          errorCode: extractPrismaErrorCode(err),
+          reason: "Conversation assignment requested before assignedUserId migration",
+        });
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Conversation assignment requires a pending database update.",
+          },
+          { status: 503 }
+        );
+      }
+      throw err;
+    }
 
     const previousAssignee = conversation?.assignedUserId ?? null;
 
@@ -315,7 +261,14 @@ export async function PATCH(req: NextRequest) {
         conversationId: conversation.id,
         assignedUserId,
       }).catch((autoErr) => {
-        console.error("[Conversations PATCH] conversation_assigned automation error:", autoErr);
+        logInboxDiagnostic("error", "conversation_assigned_automation_failed", {
+          organizationId: orgId,
+          contactId: contact.id,
+          conversationId: conversation?.id,
+          environment,
+          errorCode: extractPrismaErrorCode(autoErr),
+          reason: "Automation dispatch failed after conversation assignment",
+        });
       });
     }
 

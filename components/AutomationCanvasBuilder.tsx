@@ -40,6 +40,7 @@ import {
   Pause,
   Clock,
   X,
+  Sparkles,
 } from "lucide-react";
 import {
   AutomationAction,
@@ -202,6 +203,7 @@ function ConditionNode({ data, selected }: NodeProps<Node<FlowNodeData>>) {
 function ActionNode({ data, selected }: NodeProps<Node<FlowNodeData>>) {
   const action = data.action;
   const type = action?.type || "send_whatsapp_text";
+  const isAIAction = type.startsWith("ai_");
   let summary = "Click to configure";
   if (action?.type === "send_whatsapp_text") summary = action.message || "Enter reply text...";
   else if (action?.type === "send_whatsapp_template") summary = action.templateName || "Select template name...";
@@ -213,11 +215,23 @@ function ActionNode({ data, selected }: NodeProps<Node<FlowNodeData>>) {
   else if (action?.type === "assign_conversation") summary = action.assignedUserId ? "Assign to agent" : "Unassign conversation";
   else if (action?.type === "update_contact_field") summary = `${action.field}: ${action.value || "..."}`;
   else if (action?.type === "delay") summary = `Wait ${action.seconds || 1} second${(action.seconds || 1) === 1 ? "" : "s"}`;
+  else if (action?.type === "ai_classify") summary = `Categories: ${(action.categories || []).join(", ") || "Configure..."}`;
+  else if (action?.type === "ai_generate_reply") summary = action.instructions || "Enter AI reply instructions...";
+  else if (action?.type === "ai_detect_intent") summary = `Intents: ${(action.intents || []).join(", ") || "Auto"}`;
+  else if (action?.type === "ai_detect_sentiment") summary = "Detect positive, neutral, negative, or urgent";
+  else if (action?.type === "ai_qualify_lead") summary = action.criteria || "Define lead criteria...";
+  else if (action?.type === "ai_handoff_decision") summary = action.criteria || "Decide when to escalate to human agent";
 
   return (
     <div
       className={`min-w-[230px] max-w-[270px] rounded-xl bg-white border-2 shadow-sm transition-all ${
-        selected ? "border-blue-600 ring-4 ring-blue-500/15" : "border-slate-200 hover:border-blue-400"
+        isAIAction
+          ? selected
+            ? "border-violet-600 ring-4 ring-violet-500/15"
+            : "border-violet-200 hover:border-violet-400"
+          : selected
+          ? "border-blue-600 ring-4 ring-blue-500/15"
+          : "border-slate-200 hover:border-blue-400"
       }`}
     >
       <Handle
@@ -225,9 +239,25 @@ function ActionNode({ data, selected }: NodeProps<Node<FlowNodeData>>) {
         position={Position.Top}
         className="!w-3 !h-3 !bg-slate-500 !border-2 !border-white"
       />
-      <div className="px-3.5 py-2 bg-blue-50 border-b border-blue-100 rounded-t-[10px] flex items-center gap-2">
-        <MessageSquare className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-        <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700">Action</span>
+      <div
+        className={`px-3.5 py-2 border-b rounded-t-[10px] flex items-center gap-2 ${
+          isAIAction
+            ? "bg-violet-50 border-violet-100"
+            : "bg-blue-50 border-blue-100"
+        }`}
+      >
+        {isAIAction ? (
+          <Sparkles className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+        ) : (
+          <MessageSquare className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+        )}
+        <span
+          className={`text-[11px] font-bold uppercase tracking-wider ${
+            isAIAction ? "text-violet-700" : "text-blue-700"
+          }`}
+        >
+          {isAIAction ? "AI Action" : "Action"}
+        </span>
       </div>
       <div className="p-3.5">
         <p className="text-sm font-semibold text-slate-900">{data.label || actionLabel(type)}</p>
@@ -236,7 +266,7 @@ function ActionNode({ data, selected }: NodeProps<Node<FlowNodeData>>) {
       <Handle
         type="source"
         position={Position.Bottom}
-        className="!w-3 !h-3 !bg-blue-600 !border-2 !border-white"
+        className={`!w-3 !h-3 !border-2 !border-white ${isAIAction ? "!bg-violet-600" : "!bg-blue-600"}`}
       />
     </div>
   );
@@ -428,6 +458,93 @@ const PALETTE_GROUPS: Array<{ title: string; items: PaletteItem[] }> = [
         defaultData: () => ({
           label: "End Workflow",
           note: "Stop branch",
+        }),
+      },
+    ],
+  },
+  {
+    title: "AI Actions",
+    items: [
+      {
+        kind: "action",
+        label: "AI Classify Message",
+        description: "Classify message & auto-tag contact",
+        icon: Sparkles,
+        defaultData: () => ({
+          label: "AI Classify Message",
+          action: {
+            type: "ai_classify",
+            categories: ["Sales", "Support", "Billing"],
+            tagPrefix: "category",
+            instructions: "",
+          },
+        }),
+      },
+      {
+        kind: "action",
+        label: "AI Generate Reply",
+        description: "Draft & send KB-grounded AI reply",
+        icon: Sparkles,
+        defaultData: () => ({
+          label: "AI Generate Reply",
+          action: {
+            type: "ai_generate_reply",
+            instructions: "Answer the customer's question politely using our business knowledge base.",
+            sendReply: true,
+            fallbackMessage: "Thanks for reaching out! Our team will reply shortly.",
+          },
+        }),
+      },
+      {
+        kind: "action",
+        label: "AI Detect Intent",
+        description: "Identify customer intent & tag",
+        icon: Sparkles,
+        defaultData: () => ({
+          label: "AI Detect Intent",
+          action: {
+            type: "ai_detect_intent",
+            intents: ["sales", "support", "billing", "complaint", "general"],
+            applyTag: true,
+          },
+        }),
+      },
+      {
+        kind: "action",
+        label: "AI Detect Sentiment",
+        description: "Detect positive, negative, or urgent tone",
+        icon: Sparkles,
+        defaultData: () => ({
+          label: "AI Detect Sentiment",
+          action: { type: "ai_detect_sentiment", applyTag: true },
+        }),
+      },
+      {
+        kind: "action",
+        label: "AI Qualify Lead",
+        description: "Score lead as hot, warm, or cold",
+        icon: Sparkles,
+        defaultData: () => ({
+          label: "AI Qualify Lead",
+          action: {
+            type: "ai_qualify_lead",
+            criteria: "Hot if asking for pricing, bulk order, or immediate purchase; warm if exploring.",
+            applyTag: true,
+          },
+        }),
+      },
+      {
+        kind: "action",
+        label: "AI Human Handoff",
+        description: "Escalate complex chats to a human agent",
+        icon: Sparkles,
+        defaultData: () => ({
+          label: "AI Human Handoff",
+          action: {
+            type: "ai_handoff_decision",
+            criteria: "Escalate if customer is angry, requests a refund, or asks for a human.",
+            handoffMessage: "I'm connecting you with a specialist on our team right away.",
+          },
         }),
       },
     ],
@@ -1439,6 +1556,305 @@ export default function AutomationCanvasBuilder({
                       <p className="text-[11px] text-slate-500 mt-1">
                         Pauses workflow execution safely before continuing to the next connected block.
                       </p>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "ai_classify" && (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Categories (comma-separated, min 2)
+                        </label>
+                        <input
+                          type="text"
+                          value={(selectedNode.data.action.categories || []).join(", ")}
+                          onChange={(e) => {
+                            const cats = e.target.value
+                              .split(",")
+                              .map((c) => c.trim())
+                              .filter(Boolean);
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                type: "ai_classify",
+                                categories: cats,
+                                tagPrefix:
+                                  prev.action?.type === "ai_classify" ? prev.action.tagPrefix : "category",
+                                instructions:
+                                  prev.action?.type === "ai_classify" ? prev.action.instructions : "",
+                              },
+                            }));
+                          }}
+                          placeholder="Sales, Support, Billing"
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Tag Prefix</label>
+                        <input
+                          type="text"
+                          value={selectedNode.data.action.tagPrefix || "category"}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_classify"
+                                  ? prev.action
+                                  : { type: "ai_classify" as const, categories: ["Sales", "Support"] }),
+                                tagPrefix: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Classification Rules (optional)
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={selectedNode.data.action.instructions || ""}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_classify"
+                                  ? prev.action
+                                  : { type: "ai_classify" as const, categories: ["Sales", "Support"] }),
+                                instructions: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "ai_generate_reply" && (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          AI Reply Instructions
+                        </label>
+                        <textarea
+                          rows={4}
+                          value={selectedNode.data.action.instructions}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_generate_reply"
+                                  ? prev.action
+                                  : { type: "ai_generate_reply" as const, instructions: "" }),
+                                instructions: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Describe how AI should answer this customer message..."
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Non-AI Fallback Message
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedNode.data.action.fallbackMessage || ""}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_generate_reply"
+                                  ? prev.action
+                                  : { type: "ai_generate_reply" as const, instructions: "" }),
+                                fallbackMessage: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Fallback reply if AI provider is unavailable"
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={selectedNode.data.action.sendReply !== false}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_generate_reply"
+                                  ? prev.action
+                                  : { type: "ai_generate_reply" as const, instructions: "" }),
+                                sendReply: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                        Send reply on WhatsApp (enforces 24h window)
+                      </label>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "ai_detect_intent" && (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Intents (comma-separated)
+                        </label>
+                        <input
+                          type="text"
+                          value={(selectedNode.data.action.intents || []).join(", ")}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                type: "ai_detect_intent",
+                                intents: e.target.value
+                                  .split(",")
+                                  .map((v) => v.trim())
+                                  .filter(Boolean),
+                                applyTag:
+                                  prev.action?.type === "ai_detect_intent"
+                                    ? prev.action.applyTag !== false
+                                    : true,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={selectedNode.data.action.applyTag !== false}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_detect_intent"
+                                  ? prev.action
+                                  : { type: "ai_detect_intent" as const }),
+                                applyTag: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                        Tag contact with detected intent
+                      </label>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "ai_detect_sentiment" && (
+                    <label className="flex items-center gap-2 text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={selectedNode.data.action.applyTag !== false}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            action: { type: "ai_detect_sentiment", applyTag: e.target.checked },
+                          }))
+                        }
+                      />
+                      Tag contact with detected sentiment (positive/neutral/negative/urgent)
+                    </label>
+                  )}
+
+                  {selectedNode.data.action.type === "ai_qualify_lead" && (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Qualification Criteria
+                        </label>
+                        <textarea
+                          rows={4}
+                          value={selectedNode.data.action.criteria}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                type: "ai_qualify_lead",
+                                criteria: e.target.value,
+                                applyTag:
+                                  prev.action?.type === "ai_qualify_lead"
+                                    ? prev.action.applyTag !== false
+                                    : true,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={selectedNode.data.action.applyTag !== false}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_qualify_lead"
+                                  ? prev.action
+                                  : { type: "ai_qualify_lead" as const, criteria: "" }),
+                                applyTag: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                        Tag contact with lead tier (hot/warm/cold)
+                      </label>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "ai_handoff_decision" && (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Escalation Criteria
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={selectedNode.data.action.criteria || ""}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_handoff_decision"
+                                  ? prev.action
+                                  : { type: "ai_handoff_decision" as const }),
+                                criteria: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Handoff Notification Message (optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedNode.data.action.handoffMessage || ""}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "ai_handoff_decision"
+                                  ? prev.action
+                                  : { type: "ai_handoff_decision" as const }),
+                                handoffMessage: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Connecting you to a human agent..."
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
                     </div>
                   )}
                 </div>

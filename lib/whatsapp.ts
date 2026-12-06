@@ -380,7 +380,16 @@ export async function resolveOrganizationAndConnectionForWebhook(
         }
       }
     } catch (connErr) {
-      console.warn("[Webhook Resolver] WhatsAppConnection lookup notice:", connErr);
+      console.warn(
+        JSON.stringify({
+          scope: "wafilow_inbox",
+          event: "webhook_connection_table_lookup_fallback",
+          phoneNumberId: phoneNumberId ?? null,
+          wabaId: wabaId ?? null,
+          errorCode: (connErr as { code?: string })?.code ?? null,
+          reason: "WhatsAppConnection lookup failed; falling back to Organization/WhatsAppPhoneNumber",
+        })
+      );
     }
 
     // 2. Fall back to legacy Organization / WhatsAppPhoneNumber tables (default: production)
@@ -416,7 +425,16 @@ export async function resolveOrganizationAndConnectionForWebhook(
       }
     }
   } catch (err) {
-    console.error("[WhatsApp] Error resolving organization for webhook:", err);
+    console.error(
+      JSON.stringify({
+        scope: "wafilow_inbox",
+        event: "webhook_connection_resolver_failed",
+        phoneNumberId: phoneNumberId ?? null,
+        wabaId: wabaId ?? null,
+        errorCode: (err as { code?: string })?.code ?? null,
+        reason: "Error resolving organization for incoming webhook",
+      })
+    );
   }
 
   return null;

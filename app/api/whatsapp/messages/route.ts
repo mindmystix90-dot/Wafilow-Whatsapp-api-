@@ -22,6 +22,13 @@ import {
   sanitizeMediaFileName,
   MediaCategory,
 } from "@/lib/media-storage";
+import {
+  buildMessageMediaPreviewUrl,
+  createMessageSchemaSafe,
+  listConversationMessages,
+  logInboxDiagnostic,
+  upsertConversationTimestampSchemaSafe,
+} from "@/lib/inbox-service";
 
 export const dynamic = "force-dynamic";
 
@@ -31,27 +38,11 @@ function isMediaMessageType(t: string): t is MediaCategory {
   return t === "image" || t === "audio" || t === "video" || t === "document";
 }
 
-function buildMessageMediaPreviewUrl(m: {
-  mediaAssetId?: string | null;
-  mediaId?: string | null;
-  mediaUrl?: string | null;
-}): string | null {
-  if (m.mediaAssetId) {
-    return `/api/media/${encodeURIComponent(m.mediaAssetId)}/content`;
-  }
-  if (m.mediaId) {
-    return `/api/whatsapp/media/${encodeURIComponent(m.mediaId)}`;
-  }
-  if (m.mediaUrl && m.mediaUrl.startsWith("/api/")) {
-    return m.mediaUrl;
-  }
-  return null;
-}
-
 /**
  * GET /api/whatsapp/messages
  * Retrieves real messages from the database for a specific contact and environment,
  * along with the 24-hour customer service window status strictly derived from the latest inbound message.
+ * Uses explicit selects and falls back cleanly if optional media columns are not yet migrated.
  */
 export async function GET(req: NextRequest) {
   try {
@@ -61,219 +52,54 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const contactId = searchParams.get("contactId");
     const rawEnv = searchParams.get("environment") || "production";
+    const page = searchParams.get("page") ? Number(searchParams.get("page")) : undefined;
+    const limit = searchParams.get("limit") ? Number(searchParams.get("limit")) : undefined;
+
     let environment: WhatsAppEnvironment = "production";
     try {
       environment = validateEnvironment(rawEnv);
     } catch {
+      logInboxDiagnostic("warn", "messages_invalid_environment", {
+        organizationId: orgId,
+        contactId,
+        environment: rawEnv,
+        reason: "Invalid environment parameter; defaulting to production",
+      });
       environment = "production";
     }
 
     if (!contactId) {
       return NextResponse.json(
-        { success: false, error: "contactId query parameter is required", messages: [] },
+        { success: false, error: "contactId query parameter is required" },
         { status: 400 }
       );
     }
 
-    // Verify contact ownership
-    const contact = await prisma.contact.findUnique({ where: { id: contactId } });
-    if (!contact) {
-      return NextResponse.json(
-        { success: false, error: "Contact not found", messages: [] },
-        { status: 404 }
-      );
-    }
-
-    if (!contact.organizationId || contact.organizationId !== orgId) {
-      return NextResponse.json(
-        { success: false, error: "Access denied to contact in another workspace", messages: [] },
-        { status: 403 }
-      );
-    }
-
-    type MsgRow = {
-      id: string;
-      wamId: string | null;
-      direction: string;
-      content: string;
-      type: string;
-      status: string;
-      errorMessage: string | null;
-      timestamp: Date;
-      environment: string;
-      mediaAssetId?: string | null;
-      mediaId?: string | null;
-      mediaUrl?: string | null;
-      mediaMimeType?: string | null;
-      mediaFileName?: string | null;
-    };
-
-    let messages: MsgRow[];
-    try {
-      messages = await prisma.message.findMany({
-        where: {
-          contactId,
-          organizationId: orgId,
-          environment,
-        },
-        orderBy: { timestamp: "asc" },
-        select: {
-          id: true,
-          wamId: true,
-          direction: true,
-          content: true,
-          type: true,
-          status: true,
-          errorMessage: true,
-          timestamp: true,
-          environment: true,
-          mediaAssetId: true,
-          mediaId: true,
-          mediaUrl: true,
-          mediaMimeType: true,
-          mediaFileName: true,
-        },
-      });
-    } catch (err) {
-      if (!isMissingTableOrColumnError(err)) throw err;
-      messages = await prisma.message.findMany({
-        where: {
-          contactId,
-          organizationId: orgId,
-          environment,
-        },
-        orderBy: { timestamp: "asc" },
-        select: {
-          id: true,
-          wamId: true,
-          direction: true,
-          content: true,
-          type: true,
-          status: true,
-          errorMessage: true,
-          timestamp: true,
-          environment: true,
-        },
-      });
-    }
-
-    // Find the latest INBOUND customer message to strictly compute the 24h service window
-    const lastInbound = await prisma.message.findFirst({
-      where: {
-        contactId,
-        organizationId: orgId,
-        direction: "inbound",
-        environment,
-      },
-      orderBy: { timestamp: "desc" },
-      select: { timestamp: true },
+    const result = await listConversationMessages({
+      organizationId: orgId,
+      contactId,
+      environment,
+      page,
+      limit,
     });
 
-    const customerWindow = calculateCustomerWindow(lastInbound?.timestamp);
-
-    const formattedMessages = messages.map((m) => {
-      const d = new Date(m.timestamp);
-
-      // Extract error code and type if message failed
-      let errorCode: number | undefined;
-      let errorType: string | undefined;
-      if (m.status === "failed" && m.errorMessage) {
-        if (m.errorMessage.includes("131047") || m.errorMessage.includes("131030")) {
-          errorCode = m.errorMessage.includes("131047") ? 131047 : 131030;
-          errorType = "window_closed";
-        } else if (m.errorMessage.includes("133010")) {
-          errorCode = 133010;
-          errorType = "phone_registration_required";
-        } else if (m.errorMessage.includes("190")) {
-          errorCode = 190;
-          errorType = "token_expired";
-        }
-      }
-
-      const mediaPreviewUrl = buildMessageMediaPreviewUrl(m);
-
-      return {
-        id: m.id,
-        wamId: m.wamId,
-        sender: m.direction === "inbound" ? "customer" : "agent",
-        text: m.content,
-        type: m.type,
-        time: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        timestamp: m.timestamp,
-        status: m.status,
-        errorMessage: m.errorMessage,
-        errorCode,
-        errorType,
-        environment: m.environment,
-        mediaAssetId: m.mediaAssetId ?? null,
-        mediaId: m.mediaId ?? null,
-        mediaMimeType: m.mediaMimeType ?? null,
-        mediaFileName: m.mediaFileName ?? null,
-        mediaPreviewUrl,
-      };
-    });
+    if (!result.ok) {
+      return NextResponse.json(
+        { success: false, error: result.error },
+        { status: result.status }
+      );
+    }
 
     return NextResponse.json({
       success: true,
-      environment,
-      customerWindow,
-      messages: formattedMessages,
+      environment: result.data.environment,
+      customerWindow: result.data.customerWindow,
+      messages: result.data.messages,
+      pagination: result.data.pagination,
+      mediaColumnsAvailable: result.data.mediaColumnsAvailable,
     });
   } catch (error: unknown) {
     return handleAuthError(error);
-  }
-}
-
-async function createMessageWithMediaFallback(data: {
-  contactId: string;
-  organizationId: string;
-  environment: string;
-  wamId?: string;
-  direction: "inbound" | "outbound";
-  content: string;
-  type: string;
-  status: string;
-  errorMessage?: string;
-  mediaAssetId?: string | null;
-  mediaId?: string | null;
-  mediaUrl?: string | null;
-  mediaMimeType?: string | null;
-  mediaFileName?: string | null;
-}) {
-  try {
-    return await prisma.message.create({
-      data: {
-        contactId: data.contactId,
-        organizationId: data.organizationId,
-        environment: data.environment,
-        ...(data.wamId ? { wamId: data.wamId } : {}),
-        direction: data.direction,
-        content: data.content,
-        type: data.type,
-        status: data.status,
-        ...(data.errorMessage ? { errorMessage: data.errorMessage } : {}),
-        ...(data.mediaAssetId ? { mediaAssetId: data.mediaAssetId } : {}),
-        ...(data.mediaId ? { mediaId: data.mediaId } : {}),
-        ...(data.mediaUrl ? { mediaUrl: data.mediaUrl } : {}),
-        ...(data.mediaMimeType ? { mediaMimeType: data.mediaMimeType } : {}),
-        ...(data.mediaFileName ? { mediaFileName: data.mediaFileName } : {}),
-      },
-    });
-  } catch (err) {
-    if (!isMissingTableOrColumnError(err)) throw err;
-    return prisma.message.create({
-      data: {
-        contactId: data.contactId,
-        organizationId: data.organizationId,
-        environment: data.environment,
-        ...(data.wamId ? { wamId: data.wamId } : {}),
-        direction: data.direction,
-        content: data.content,
-        type: data.type,
-        status: data.status,
-        ...(data.errorMessage ? { errorMessage: data.errorMessage } : {}),
-      },
-    });
   }
 }
 
@@ -356,10 +182,23 @@ export async function POST(req: NextRequest) {
     }
 
     // Resolve Contact with strict tenant ownership check
-    let contact = null;
+    let contact: {
+      id: string;
+      phoneNumber: string;
+      organizationId: string | null;
+      environment: string;
+    } | null = null;
+    const contactSelect = {
+      id: true,
+      phoneNumber: true,
+      organizationId: true,
+      environment: true,
+    };
+
     if (contactId) {
       contact = await prisma.contact.findUnique({
         where: { id: contactId },
+        select: contactSelect,
       });
     } else if (to) {
       const norm = normalizePhoneNumber(to);
@@ -371,6 +210,7 @@ export async function POST(req: NextRequest) {
       }
       const existingByPhone = await prisma.contact.findUnique({
         where: { phoneNumber: norm.digits },
+        select: contactSelect,
       });
       if (
         existingByPhone &&
@@ -384,12 +224,15 @@ export async function POST(req: NextRequest) {
       }
 
       if (existingByPhone) {
+        const nextContactEnv =
+          existingByPhone.environment === "production" ? "production" : environment;
         contact = await prisma.contact.update({
           where: { id: existingByPhone.id },
           data: {
             organizationId: sessionOrgId,
-            environment,
+            environment: nextContactEnv,
           },
+          select: contactSelect,
         });
       } else {
         contact = await prisma.contact.create({
@@ -401,6 +244,7 @@ export async function POST(req: NextRequest) {
             organizationId: sessionOrgId,
             environment,
           },
+          select: contactSelect,
         });
       }
     }
@@ -658,7 +502,7 @@ export async function POST(req: NextRequest) {
 
     if (!sendResult.success || !sendResult.messageId) {
       // Failed sends are recorded with status: "failed" and NEVER counted toward message quota
-      const failedMsg = await createMessageWithMediaFallback({
+      const failedMsg = await createMessageSchemaSafe({
         contactId: contact.id,
         organizationId: sessionOrgId,
         environment,
@@ -716,7 +560,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Meta confirmed acceptance (`messages[0].id`) — persist as `sent`
-    const savedMsg = await createMessageWithMediaFallback({
+    const savedMsg = await createMessageSchemaSafe({
       contactId: contact.id,
       organizationId: sessionOrgId,
       environment,
@@ -731,31 +575,20 @@ export async function POST(req: NextRequest) {
       mediaFileName: resolvedMediaFileName,
     });
 
+    const now = new Date();
+    const nextContactEnv = contact.environment === "production" ? "production" : environment;
     await prisma.contact.update({
       where: { id: contact.id },
-      data: { updatedAt: new Date(), environment },
+      data: { updatedAt: now, environment: nextContactEnv },
+      select: { id: true },
     });
 
-    const existingConv = await prisma.conversation.findFirst({
-      where: { contactId: contact.id, organizationId: sessionOrgId, environment },
+    await upsertConversationTimestampSchemaSafe({
+      contactId: contact.id,
+      organizationId: sessionOrgId,
+      environment,
+      messageTimestamp: now,
     });
-
-    if (existingConv) {
-      await prisma.conversation.update({
-        where: { id: existingConv.id },
-        data: { lastMessageAt: new Date() },
-      });
-    } else {
-      await prisma.conversation.create({
-        data: {
-          contactId: contact.id,
-          organizationId: sessionOrgId,
-          environment,
-          lastMessageAt: new Date(),
-          status: "open",
-        },
-      });
-    }
 
     const d = new Date(savedMsg.timestamp);
     return NextResponse.json({

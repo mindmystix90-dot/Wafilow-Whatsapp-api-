@@ -36,6 +36,7 @@ import {
   Workflow,
   ChevronDown,
   ChevronRight,
+  Sparkles,
 } from "lucide-react";
 
 interface AutomationItem {
@@ -169,6 +170,29 @@ export default function AutomationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // AI Automation Builder (natural-language -> draft preview -> explicit user approval)
+  const [showAiGenerator, setShowAiGenerator] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiGenError, setAiGenError] = useState<string | null>(null);
+  const [aiPreview, setAiPreview] = useState<{
+    name: string;
+    description: string;
+    triggerType: AutomationTriggerType;
+    triggerConfig: AutomationTriggerConfig;
+    conditions: AutomationConditionGroup;
+    actions: AutomationAction[];
+    workflowGraph: WorkflowGraph;
+    nodeExplanations: Array<{ nodeId: string; label: string; kind: string; explanation: string }>;
+    provider?: string;
+    model?: string;
+  } | null>(null);
+  const [aiDraftSeed, setAiDraftSeed] = useState<{
+    name: string;
+    description: string;
+    graph: WorkflowGraph;
+  } | null>(null);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -210,13 +234,65 @@ export default function AutomationsPage() {
 
   const openCreateBuilder = () => {
     setEditingAutomation(null);
+    setAiDraftSeed(null);
     setBuilderMode("create");
     setError(null);
     setNotice(null);
   };
 
+  const handleGenerateWithAI = async () => {
+    if (!aiPrompt.trim() || aiGenerating) return;
+    setAiGenerating(true);
+    setAiGenError(null);
+    setAiPreview(null);
+    try {
+      const res = await fetch("/api/ai/automations/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: aiPrompt.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setAiGenError(data.error || "Unable to generate workflow preview.");
+      } else {
+        setAiPreview({
+          name: data.name,
+          description: data.description,
+          triggerType: data.triggerType,
+          triggerConfig: data.triggerConfig,
+          conditions: data.conditions,
+          actions: data.actions,
+          workflowGraph: data.workflowGraph,
+          nodeExplanations: data.nodeExplanations || [],
+          provider: data.provider,
+          model: data.model,
+        });
+      }
+    } catch {
+      setAiGenError("Network error contacting AI automation builder.");
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const approveAndLoadAiDraft = () => {
+    if (!aiPreview) return;
+    setEditingAutomation(null);
+    setAiDraftSeed({
+      name: aiPreview.name,
+      description: aiPreview.description,
+      graph: aiPreview.workflowGraph,
+    });
+    setShowAiGenerator(false);
+    setBuilderMode("create");
+    setNotice(
+      "AI draft loaded into the visual builder as PAUSED/DRAFT. Review each node and explicitly save or activate when ready."
+    );
+  };
+
   const openEditBuilder = (item: AutomationItem) => {
     setEditingAutomation(item);
+    setAiDraftSeed(null);
     setBuilderMode("edit");
     setError(null);
     setNotice(null);
@@ -372,8 +448,18 @@ export default function AutomationsPage() {
               <RefreshCw className="w-4 h-4" />
             </button>
             <button
+              onClick={() => {
+                setShowAiGenerator(true);
+                setAiGenError(null);
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-violet-700 bg-violet-50 border border-violet-200 rounded-xl hover:bg-violet-100 transition-colors cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              Generate with AI
+            </button>
+            <button
               onClick={openCreateBuilder}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 shadow-sm transition-colors"
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 shadow-sm transition-colors cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               New Visual Workflow
@@ -411,13 +497,112 @@ export default function AutomationsPage() {
           </div>
         )}
 
+        {/* AI Workflow Generator Panel (Preview -> Explicit User Approval -> Draft Builder) */}
+        {showAiGenerator && (
+          <div className="bg-white rounded-2xl border-2 border-violet-200 shadow-sm p-5 space-y-4">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-violet-600" />
+                  AI Automation Builder
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Describe your WhatsApp workflow in plain English. AI generates a validated draft preview — nothing is saved or activated without your approval.
+                </p>
+              </div>
+              <button
+                onClick={() => setShowAiGenerator(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <textarea
+                rows={3}
+                value={aiPrompt}
+                onChange={(e) => setAiPrompt(e.target.value)}
+                placeholder='Example: "When a customer messages about pricing or demo, qualify the lead with AI, detect sentiment, and send a helpful AI reply during business hours or hand off to a human if urgent."'
+                className="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-violet-500/20"
+              />
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-[11px] text-slate-500">
+                  Uses only allowlisted Wafilow triggers, conditions, and AI actions. Always starts as Draft/Paused.
+                </p>
+                <button
+                  onClick={handleGenerateWithAI}
+                  disabled={aiGenerating || aiPrompt.trim().length < 6}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50 rounded-xl cursor-pointer"
+                >
+                  {aiGenerating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                  {aiGenerating ? "Drafting workflow..." : "Generate Draft Preview"}
+                </button>
+              </div>
+            </div>
+
+            {aiGenError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+                {aiGenError}
+              </div>
+            )}
+
+            {aiPreview && (
+              <div className="border border-violet-100 bg-violet-50/40 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">{aiPreview.name}</p>
+                    <p className="text-xs text-slate-600">{aiPreview.description}</p>
+                  </div>
+                  <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800">
+                    Draft Preview · Requires Approval
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Step-by-Step Node Explanations ({aiPreview.nodeExplanations.length} nodes)
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {aiPreview.nodeExplanations.map((n, idx) => (
+                      <div key={n.nodeId} className="bg-white border border-slate-200 rounded-lg p-2.5">
+                        <p className="text-xs font-semibold text-slate-900">
+                          {idx + 1}. {n.label}{" "}
+                          <span className="text-[10px] font-medium uppercase text-violet-600">({n.kind})</span>
+                        </p>
+                        <p className="text-[11px] text-slate-600 mt-0.5">{n.explanation}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    onClick={() => setAiPreview(null)}
+                    className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900"
+                  >
+                    Discard
+                  </button>
+                  <button
+                    onClick={approveAndLoadAiDraft}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Review & Edit in Visual Builder (Draft)
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Visual Drag-and-Drop Builder */}
         {builderMode !== "closed" && (
           <AutomationCanvasBuilder
-            key={editingAutomation?.id || "new-workflow"}
-            initialName={editingAutomation?.name || ""}
-            initialDescription={editingAutomation?.description || ""}
-            initialStatus={editingAutomation?.status || "paused"}
+            key={editingAutomation?.id || (aiDraftSeed ? `ai-draft-${aiDraftSeed.name}` : "new-workflow")}
+            initialName={editingAutomation?.name || aiDraftSeed?.name || ""}
+            initialDescription={editingAutomation?.description || aiDraftSeed?.description || ""}
+            initialStatus={editingAutomation?.status || (aiDraftSeed ? "draft" : "paused")}
             initialTimezone={editingAutomation?.timezone || "UTC"}
             initialMaxRetries={editingAutomation?.maxRetries || 3}
             initialGraph={
@@ -430,7 +615,7 @@ export default function AutomationsPage() {
                     actions: editingAutomation.actions,
                     elseActions: editingAutomation.elseActions,
                   })
-                : createStarterGraph()
+                : aiDraftSeed?.graph || createStarterGraph()
             }
             version={editingAutomation?.version}
             teamMembers={teamMembers}
@@ -440,6 +625,7 @@ export default function AutomationsPage() {
             onCancel={() => {
               setBuilderMode("closed");
               setEditingAutomation(null);
+              setAiDraftSeed(null);
             }}
           />
         )}
