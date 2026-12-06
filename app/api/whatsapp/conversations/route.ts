@@ -31,9 +31,20 @@ export async function GET(req: NextRequest) {
       },
       include: {
         messages: {
+          // Select only inbox preview fields. The production DB may be one
+          // additive migration behind and not yet have the optional media columns.
+          // Selecting the whole Message model makes Prisma request every column
+          // (including mediaAssetId) and breaks the entire inbox with P2022.
           where: { environment },
           orderBy: { timestamp: "desc" },
           take: 1,
+          select: {
+            id: true,
+            content: true,
+            timestamp: true,
+            status: true,
+            direction: true,
+          },
         },
         _count: {
           select: {
