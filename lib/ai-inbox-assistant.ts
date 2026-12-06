@@ -60,10 +60,7 @@ export interface InboxAssistResult {
   autoSent: false;
   requiresHumanApproval: true;
   isSummary?: boolean;
-  provider?: string;
-  model?: string;
   totalTokens?: number;
-  estimatedCostUsd?: number;
   error?: string;
   errorCode?: string;
 }
@@ -104,7 +101,6 @@ export async function runInboxMessageAssistant(
   deps: AIEngineDeps = {}
 ): Promise<InboxAssistResult> {
   const db: DbClient = deps.db || prisma;
-  const env = deps.env || process.env;
   const environment: WhatsAppEnvironment = params.environment || "production";
 
   // 1. Strict tenant isolation: verify contact belongs to this organization
@@ -168,7 +164,7 @@ export async function runInboxMessageAssistant(
     )
     .join("\n");
 
-  const config = await getOrganizationAIConfig(params.organizationId, db, env);
+  const config = await getOrganizationAIConfig(params.organizationId, db);
   const needsKb =
     params.action === "generate_reply" || params.action === "suggest_next_response";
   const latestCustomerMsg =
@@ -222,8 +218,6 @@ export async function runInboxMessageAssistant(
       action: params.action,
       autoSent: false,
       requiresHumanApproval: true,
-      provider: aiRes.provider,
-      model: aiRes.model,
       error: aiRes.error || "AI assistant could not generate a suggestion.",
       errorCode: aiRes.errorCode,
     };
@@ -237,9 +231,6 @@ export async function runInboxMessageAssistant(
     autoSent: false, // STRICT: Live Inbox AI assistant NEVER auto-sends WhatsApp messages
     requiresHumanApproval: true,
     isSummary: Boolean(meta?.isSummary),
-    provider: aiRes.provider,
-    model: aiRes.model,
     totalTokens: aiRes.totalTokens,
-    estimatedCostUsd: aiRes.estimatedCostUsd,
   };
 }

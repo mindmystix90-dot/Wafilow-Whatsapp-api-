@@ -1,56 +1,35 @@
 import { NextRequest, NextResponse } from "next/server";
-import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { handleAuthError, requireActiveUserSession } from "@/lib/admin-auth";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
+import { parseCustomerAIConfigUpdatePayload } from "@/lib/ai-config-schema";
 import {
-  getAIProviderStatus,
   getMonthlyOrganizationAIUsage,
   getOrganizationAIConfig,
+  isCentralAIServiceAvailable,
   isGlobalAIEnabled,
-  normalizeAIModel,
-  normalizeAIProvider,
+  toCustomerSafeAIConfig,
 } from "@/lib/ai-engine";
-
-const updateConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  provider: z.enum(["gemini", "openai"]).optional(),
-  model: z.string().trim().min(1).max(80).optional(),
-  chatbotEnabled: z.boolean().optional(),
-  assistantName: z.string().trim().min(1).max(80).optional(),
-  personality: z.string().trim().min(1).max(600).optional(),
-  language: z.string().trim().min(1).max(60).optional(),
-  tone: z.enum(["professional", "friendly", "concise", "formal"]).optional(),
-  businessDescription: z.string().max(4000).optional(),
-  policies: z.string().max(4000).optional(),
-  productsServices: z.string().max(4000).optional(),
-  fallbackResponse: z.string().trim().min(1).max(1000).optional(),
-  handoffEnabled: z.boolean().optional(),
-  handoffKeywords: z.string().max(500).optional(),
-  handoffMessage: z.string().trim().min(1).max(1000).optional(),
-  answerMode: z.enum(["all_messages", "unassigned_only", "outside_hours_only"]).optional(),
-  operatingHours: z.string().trim().min(1).max(120).optional(),
-  timezone: z.string().trim().min(1).max(64).optional(),
-  allowedBehavior: z.string().max(1500).optional(),
-  templateOutsideWindow: z.string().max(128).optional(),
-});
 
 export async function GET() {
   try {
     const session = await requireActiveUserSession();
-    const [config, globalEnabled, monthlyUsage] = await Promise.all([
+    const [config, globalEnabled, aiAvailable, monthlyUsage] = await Promise.all([
       getOrganizationAIConfig(session.organizationId),
       isGlobalAIEnabled(),
+      isCentralAIServiceAvailable(),
       getMonthlyOrganizationAIUsage(session.organizationId),
     ]);
-    const providerStatus = getAIProviderStatus();
 
     return NextResponse.json({
       success: true,
       globalEnabled,
-      providerStatus,
-      config,
-      monthlyUsage,
+      aiAvailable,
+      config: toCustomerSafeAIConfig(config),
+      monthlyUsage: {
+        totalTokens: monthlyUsage.totalTokens,
+        requestCount: monthlyUsage.requestCount,
+      },
     });
   } catch (error) {
     return handleAuthError(error);
@@ -61,26 +40,24 @@ export async function PUT(req: NextRequest) {
   try {
     const session = await requireActiveUserSession();
     const body = await req.json().catch(() => null);
-    const parsed = updateConfigSchema.safeParse(body);
+    const parsed = parseCustomerAIConfigUpdatePayload(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { success: false, error: parsed.error.issues[0]?.message || "Invalid AI configuration payload." },
+        {
+          success: false,
+          error:
+            parsed.error.issues[0]?.message ||
+            "Invalid AI configuration payload. Provider, model, credential, and quota fields cannot be modified by customers.",
+        },
         { status: 400 }
       );
     }
 
     const current = await getOrganizationAIConfig(session.organizationId);
     const data = parsed.data;
-    const nextProvider = normalizeAIProvider(data.provider ?? current.provider);
-    const nextModel = normalizeAIModel(
-      nextProvider,
-      data.model ?? (data.provider && data.provider !== current.provider ? undefined : current.model)
-    );
 
     const payload = {
       enabled: data.enabled ?? current.enabled,
-      provider: nextProvider,
-      model: nextModel,
       chatbotEnabled: data.chatbotEnabled ?? current.chatbotEnabled,
       assistantName: data.assistantName ?? current.assistantName,
       personality: data.personality ?? current.personality,
@@ -116,7 +93,7 @@ export async function PUT(req: NextRequest) {
         return NextResponse.json(
           {
             success: false,
-            error: "AI configuration tables are not migrated yet. Apply the additive AI migration first.",
+            error: "AI configuration tables are not migrated yet.",
           },
           { status: 503 }
         );
@@ -127,7 +104,7 @@ export async function PUT(req: NextRequest) {
     const updated = await getOrganizationAIConfig(session.organizationId);
     return NextResponse.json({
       success: true,
-      config: updated,
+      config: toCustomerSafeAIConfig(updated),
     });
   } catch (error) {
     return handleAuthError(error);

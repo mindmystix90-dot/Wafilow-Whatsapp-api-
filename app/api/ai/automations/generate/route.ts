@@ -3,9 +3,15 @@ import { z } from "zod";
 import { handleAuthError, requireActiveUserSession } from "@/lib/admin-auth";
 import { generateAutomationWorkflowFromPrompt } from "@/lib/ai-automation";
 
-const generateSchema = z.object({
-  prompt: z.string().trim().min(6, "Describe the automation workflow in at least 6 characters.").max(2000),
-});
+const generateSchema = z
+  .object({
+    prompt: z
+      .string()
+      .trim()
+      .min(6, "Describe the automation workflow in at least 6 characters.")
+      .max(2000),
+  })
+  .strict();
 
 export async function POST(req: NextRequest) {
   try {

@@ -230,7 +230,6 @@ function InboxContent() {
     suggestion: string;
     isSummary: boolean;
     action: string;
-    model?: string;
   } | null>(null);
   const [aiAssistError, setAiAssistError] = useState<string | null>(null);
   const [aiTranslateLang, setAiTranslateLang] = useState("English");
@@ -273,7 +272,6 @@ function InboxContent() {
           suggestion: data.suggestion || "",
           isSummary: Boolean(data.isSummary),
           action: data.action,
-          model: data.model,
         });
       }
     } catch {
@@ -2208,9 +2206,6 @@ function InboxContent() {
                           <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
                             {aiAssistResult.isSummary ? "Conversation Summary" : "Suggested Draft"}
                           </span>
-                          {aiAssistResult.model && (
-                            <span className="text-[10px] text-slate-400">{aiAssistResult.model}</span>
-                          )}
                         </div>
                         <p className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
                           {aiAssistResult.suggestion}

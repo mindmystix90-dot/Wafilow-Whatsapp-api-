@@ -16,31 +16,12 @@ import {
   CheckCircle2,
   AlertTriangle,
   RefreshCw,
-  ShieldCheck,
   X,
 } from "lucide-react";
 
-interface ModelSpec {
-  id: string;
-  provider: "gemini" | "openai";
-  label: string;
-  description: string;
-}
-
-interface ProviderStatus {
-  envEnabled: boolean;
-  defaultProvider: "gemini" | "openai";
-  defaultModel: string;
-  geminiConfigured: boolean;
-  openaiConfigured: boolean;
-  models: ModelSpec[];
-}
-
-interface AIConfig {
+interface CustomerAIConfig {
   organizationId: string;
   enabled: boolean;
-  provider: "gemini" | "openai";
-  model: string;
   monthlyTokenLimit: number;
   monthlyRequestLimit: number;
   chatbotEnabled: boolean;
@@ -83,13 +64,9 @@ interface KnowledgeDocument {
 interface UsageHistoryRow {
   id: string;
   feature: string;
-  provider: string;
-  model: string;
   totalTokens: number;
-  estimatedCostUsd: number;
   latencyMs: number;
   status: string;
-  errorCode: string | null;
   createdAt: string;
 }
 
@@ -97,10 +74,10 @@ export default function AIPlatformPage() {
   const [activeTab, setActiveTab] = useState<"settings" | "knowledge" | "tester" | "usage">("settings");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [globalEnabled, setGlobalEnabled] = useState(true);
-  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
-  const [config, setConfig] = useState<AIConfig | null>(null);
-  const [monthlyUsage, setMonthlyUsage] = useState({ totalTokens: 0, requestCount: 0, estimatedCostUsd: 0 });
+  const [globalEnabled, setGlobalEnabled] = useState(false);
+  const [aiAvailable, setAiAvailable] = useState(false);
+  const [config, setConfig] = useState<CustomerAIConfig | null>(null);
+  const [monthlyUsage, setMonthlyUsage] = useState({ totalTokens: 0, requestCount: 0 });
 
   // Knowledge base state
   const [entries, setEntries] = useState<KnowledgeEntry[]>([]);
@@ -120,9 +97,8 @@ export default function AIPlatformPage() {
       successfulRequests: number;
       failedRequests: number;
       totalTokens: number;
-      estimatedCostUsd: number;
     };
-    byFeature: Record<string, { requests: number; tokens: number; costUsd: number }>;
+    byFeature: Record<string, { requests: number; tokens: number }>;
     recentHistory: UsageHistoryRow[];
   } | null>(null);
 
@@ -160,9 +136,9 @@ export default function AIPlatformPage() {
         setError(cfgData.error || "Failed to load AI configuration.");
       } else {
         setGlobalEnabled(Boolean(cfgData.globalEnabled));
-        setProviderStatus(cfgData.providerStatus || null);
+        setAiAvailable(Boolean(cfgData.aiAvailable));
         setConfig(cfgData.config || null);
-        setMonthlyUsage(cfgData.monthlyUsage || { totalTokens: 0, requestCount: 0, estimatedCostUsd: 0 });
+        setMonthlyUsage(cfgData.monthlyUsage || { totalTokens: 0, requestCount: 0 });
       }
 
       if (kbRes.ok && kbData.success) {
@@ -178,7 +154,7 @@ export default function AIPlatformPage() {
         });
       }
     } catch {
-      setError("Network error loading AI Platform data.");
+      setError("Network error loading AI Assistant data.");
     } finally {
       setLoading(false);
     }
@@ -200,17 +176,37 @@ export default function AIPlatformPage() {
     setError(null);
     setNotice(null);
     try {
+      const payload = {
+        enabled: config.enabled,
+        chatbotEnabled: config.chatbotEnabled,
+        assistantName: config.assistantName,
+        personality: config.personality,
+        language: config.language,
+        tone: config.tone,
+        businessDescription: config.businessDescription,
+        policies: config.policies,
+        productsServices: config.productsServices,
+        fallbackResponse: config.fallbackResponse,
+        handoffEnabled: config.handoffEnabled,
+        handoffKeywords: config.handoffKeywords,
+        handoffMessage: config.handoffMessage,
+        answerMode: config.answerMode,
+        operatingHours: config.operatingHours,
+        timezone: config.timezone,
+        allowedBehavior: config.allowedBehavior,
+        templateOutsideWindow: config.templateOutsideWindow,
+      };
       const res = await fetch("/api/ai/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(config),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        setError(data.error || "Failed to save AI configuration.");
+        setError(data.error || "Failed to save AI settings.");
       } else {
         setConfig(data.config);
-        setNotice("AI Platform and Chatbot settings saved.");
+        setNotice("AI Assistant and Chatbot settings saved.");
       }
     } catch {
       setError("Network error saving AI settings.");
@@ -350,7 +346,6 @@ export default function AIPlatformPage() {
         ]);
       } else {
         const metaParts = [
-          data.model ? `${data.provider}/${data.model}` : null,
           typeof data.totalTokens === "number" && data.totalTokens > 0
             ? `${data.totalTokens} tokens`
             : null,
@@ -378,10 +373,6 @@ export default function AIPlatformPage() {
     }
   };
 
-  const availableModelsForProvider = (providerStatus?.models || []).filter(
-    (m) => m.provider === (config?.provider || "gemini")
-  );
-
   const tokenPercent = config?.monthlyTokenLimit
     ? Math.min(100, Math.round((monthlyUsage.totalTokens / config.monthlyTokenLimit) * 100))
     : 0;
@@ -391,8 +382,8 @@ export default function AIPlatformPage() {
 
   return (
     <AppLayout
-      title="AI Platform & Chatbot"
-      subtitle="Configure your WhatsApp AI Customer Chatbot, tenant knowledge base, and AI provider preferences"
+      title="AI Assistant & Chatbot"
+      subtitle="Configure your WhatsApp AI Customer Chatbot, knowledge base, and workspace AI features"
       action={
         <button
           onClick={loadAll}
@@ -404,14 +395,21 @@ export default function AIPlatformPage() {
       }
     >
       <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-6">
-        {!globalEnabled && (
+        {!globalEnabled ? (
           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-sm flex items-center gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
             <span>
-              AI features are currently paused globally by the platform administrator. You can still configure your settings and knowledge base.
+              AI features are currently paused at the platform level. You can still prepare your chatbot settings and knowledge base.
             </span>
           </div>
-        )}
+        ) : !aiAvailable ? (
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-sm flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+            <span>
+              Wafilow AI service is temporarily unavailable. Live chatbot replies will use your configured fallback response until service resumes.
+            </span>
+          </div>
+        ) : null}
 
         {error && (
           <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm flex items-center justify-between">
@@ -433,10 +431,10 @@ export default function AIPlatformPage() {
         <div className="flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-2xl p-1.5 w-fit">
           {(
             [
-              ["settings", "Chatbot & Provider Settings", Bot],
+              ["settings", "AI Features & Chatbot", Bot],
               ["knowledge", `Knowledge Base (${entries.length + documents.length})`, BookOpen],
               ["tester", "Test Chatbot", FlaskConical],
-              ["usage", "Usage & History", BarChart3],
+              ["usage", "Usage & Quota", BarChart3],
             ] as const
           ).map(([tabId, label, Icon]) => (
             <button
@@ -457,47 +455,39 @@ export default function AIPlatformPage() {
         {loading || !config ? (
           <div className="py-16 flex flex-col items-center justify-center text-slate-500">
             <Loader2 className="w-7 h-7 animate-spin text-[#5938F5] mb-3" />
-            <p className="text-sm">Loading AI Platform configuration...</p>
+            <p className="text-sm">Loading AI Assistant settings...</p>
           </div>
         ) : (
           <>
-            {/* TAB 1: SETTINGS & CHATBOT CONFIG */}
+            {/* TAB 1: WORKSPACE AI FEATURES & CHATBOT CONFIG */}
             {activeTab === "settings" && (
               <div className="space-y-6">
-                {/* Provider & Master Toggles */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
                   <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
                     <div>
                       <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                         <Sparkles className="w-4 h-4 text-[#5938F5]" />
-                        Workspace AI Engine & Provider
+                        Workspace AI Features
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Credentials are managed strictly on the server via environment variables and never exposed to browsers.
+                        Managed directly by Wafilow. Enable AI assistance for your Live Inbox, Automations, and WhatsApp Customer Chatbot.
                       </p>
                     </div>
-                    <div className="flex items-center gap-3 text-xs">
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-semibold ${
-                          providerStatus?.geminiConfigured
-                            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                            : "bg-slate-100 text-slate-500 border border-slate-200"
-                        }`}
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        Gemini: {providerStatus?.geminiConfigured ? "Configured" : "Not Set"}
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-semibold ${
-                          providerStatus?.openaiConfigured
-                            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                            : "bg-slate-100 text-slate-500 border border-slate-200"
-                        }`}
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        OpenAI: {providerStatus?.openaiConfigured ? "Configured" : "Not Set"}
-                      </span>
-                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold border ${
+                        globalEnabled && aiAvailable && config.enabled
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : "bg-slate-100 text-slate-600 border-slate-200"
+                      }`}
+                    >
+                      {!globalEnabled
+                        ? "Platform Paused"
+                        : !aiAvailable
+                        ? "Temporarily Unavailable"
+                        : config.enabled
+                        ? "Workspace AI Enabled"
+                        : "Workspace AI Off"}
+                    </span>
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -531,40 +521,6 @@ export default function AIPlatformPage() {
                       />
                     </label>
                   </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">AI Provider</label>
-                      <select
-                        value={config.provider}
-                        onChange={(e) => {
-                          const nextProvider = e.target.value as "gemini" | "openai";
-                          const firstModel =
-                            (providerStatus?.models || []).find((m) => m.provider === nextProvider)?.id ||
-                            (nextProvider === "openai" ? "gpt-4o-mini" : "gemini-4-hydrogen");
-                          setConfig({ ...config, provider: nextProvider, model: firstModel });
-                        }}
-                        className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-xl bg-white"
-                      >
-                        <option value="gemini">Google Gemini API</option>
-                        <option value="openai">OpenAI API</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">Model</label>
-                      <select
-                        value={config.model}
-                        onChange={(e) => setConfig({ ...config, model: e.target.value })}
-                        className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-xl bg-white"
-                      >
-                        {availableModelsForProvider.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
                 </div>
 
                 {/* Chatbot Persona & Business Context */}
@@ -596,7 +552,7 @@ export default function AIPlatformPage() {
                         onChange={(e) =>
                           setConfig({
                             ...config,
-                            tone: e.target.value as AIConfig["tone"],
+                            tone: e.target.value as CustomerAIConfig["tone"],
                           })
                         }
                         className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
@@ -681,7 +637,7 @@ export default function AIPlatformPage() {
                         onChange={(e) =>
                           setConfig({
                             ...config,
-                            answerMode: e.target.value as AIConfig["answerMode"],
+                            answerMode: e.target.value as CustomerAIConfig["answerMode"],
                           })
                         }
                         className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
@@ -716,7 +672,7 @@ export default function AIPlatformPage() {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Non-AI Fallback Response (used if AI provider fails)
+                        Non-AI Fallback Response (used if AI service is unavailable)
                       </label>
                       <input
                         type="text"
@@ -780,7 +736,7 @@ export default function AIPlatformPage() {
                       className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] disabled:opacity-50 text-white text-sm font-semibold shadow-sm cursor-pointer"
                     >
                       {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                      {saving ? "Saving..." : "Save AI Configuration"}
+                      {saving ? "Saving..." : "Save AI Settings"}
                     </button>
                   </div>
                 </div>
@@ -790,7 +746,6 @@ export default function AIPlatformPage() {
             {/* TAB 2: TENANT KNOWLEDGE BASE */}
             {activeTab === "knowledge" && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {/* FAQ Q&A Pairs */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
                   <div>
                     <h3 className="text-sm font-bold text-slate-900">FAQ Question & Answer Pairs</h3>
@@ -870,7 +825,6 @@ export default function AIPlatformPage() {
                   </div>
                 </div>
 
-                {/* Knowledge Documents */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
                   <div>
                     <h3 className="text-sm font-bold text-slate-900">Business Knowledge Documents</h3>
@@ -1048,10 +1002,10 @@ export default function AIPlatformPage() {
               </div>
             )}
 
-            {/* TAB 4: USAGE & REQUEST HISTORY */}
+            {/* TAB 4: USAGE & QUOTA (NO PROVIDER OR MODEL DETAILS) */}
             {activeTab === "usage" && (
               <div className="space-y-5">
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="bg-white rounded-2xl border border-slate-200 p-4">
                     <p className="text-xs font-medium text-slate-500">Monthly Tokens</p>
                     <p className="text-xl font-bold text-slate-900 mt-1 tabular-nums">
@@ -1077,24 +1031,17 @@ export default function AIPlatformPage() {
                     </p>
                   </div>
                   <div className="bg-white rounded-2xl border border-slate-200 p-4">
-                    <p className="text-xs font-medium text-slate-500">Estimated Cost (Month)</p>
-                    <p className="text-xl font-bold text-slate-900 mt-1 tabular-nums">
-                      ${(usageReport?.summary.estimatedCostUsd ?? monthlyUsage.estimatedCostUsd).toFixed(4)}
-                    </p>
-                    <p className="text-[11px] text-slate-400 mt-1">Actual provider calls only</p>
-                  </div>
-                  <div className="bg-white rounded-2xl border border-slate-200 p-4">
                     <p className="text-xs font-medium text-slate-500">Failed / Timeout Calls</p>
                     <p className="text-xl font-bold text-rose-600 mt-1 tabular-nums">
                       {usageReport?.summary.failedRequests ?? 0}
                     </p>
-                    <p className="text-[11px] text-slate-400 mt-1">Zero tokens billed on failures</p>
+                    <p className="text-[11px] text-slate-400 mt-1">Failed requests do not count toward token quota</p>
                   </div>
                 </div>
 
                 <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
                   <div className="px-5 py-3.5 border-b border-slate-100">
-                    <h3 className="text-sm font-bold text-slate-900">Recent AI Request History</h3>
+                    <h3 className="text-sm font-bold text-slate-900">Recent AI Activity</h3>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
@@ -1102,9 +1049,7 @@ export default function AIPlatformPage() {
                         <tr>
                           <th className="px-4 py-2.5">Time</th>
                           <th className="px-4 py-2.5">Feature</th>
-                          <th className="px-4 py-2.5">Provider / Model</th>
                           <th className="px-4 py-2.5">Tokens</th>
-                          <th className="px-4 py-2.5">Est. Cost</th>
                           <th className="px-4 py-2.5">Latency</th>
                           <th className="px-4 py-2.5">Status</th>
                         </tr>
@@ -1112,7 +1057,7 @@ export default function AIPlatformPage() {
                       <tbody className="divide-y divide-slate-100">
                         {(usageReport?.recentHistory || []).length === 0 ? (
                           <tr>
-                            <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
+                            <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
                               No AI requests recorded yet.
                             </td>
                           </tr>
@@ -1123,14 +1068,8 @@ export default function AIPlatformPage() {
                                 {new Date(row.createdAt).toLocaleString()}
                               </td>
                               <td className="px-4 py-2.5 font-medium text-slate-800">{row.feature}</td>
-                              <td className="px-4 py-2.5 text-slate-600">
-                                {row.provider} / {row.model}
-                              </td>
                               <td className="px-4 py-2.5 tabular-nums text-slate-700">
                                 {row.totalTokens.toLocaleString()}
-                              </td>
-                              <td className="px-4 py-2.5 tabular-nums text-slate-700">
-                                ${row.estimatedCostUsd.toFixed(5)}
                               </td>
                               <td className="px-4 py-2.5 tabular-nums text-slate-500">
                                 {row.latencyMs}ms
@@ -1144,7 +1083,6 @@ export default function AIPlatformPage() {
                                   }`}
                                 >
                                   {row.status}
-                                  {row.errorCode ? ` (${row.errorCode})` : ""}
                                 </span>
                               </td>
                             </tr>

@@ -184,8 +184,6 @@ export default function AutomationsPage() {
     actions: AutomationAction[];
     workflowGraph: WorkflowGraph;
     nodeExplanations: Array<{ nodeId: string; label: string; kind: string; explanation: string }>;
-    provider?: string;
-    model?: string;
   } | null>(null);
   const [aiDraftSeed, setAiDraftSeed] = useState<{
     name: string;
@@ -264,8 +262,6 @@ export default function AutomationsPage() {
           actions: data.actions,
           workflowGraph: data.workflowGraph,
           nodeExplanations: data.nodeExplanations || [],
-          provider: data.provider,
-          model: data.model,
         });
       }
     } catch {

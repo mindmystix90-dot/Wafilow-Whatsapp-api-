@@ -34,10 +34,7 @@ export interface GeneratedAutomationPreview {
     kind: string;
     explanation: string;
   }>;
-  provider?: string;
-  model?: string;
   totalTokens?: number;
-  estimatedCostUsd?: number;
   error?: string;
   errorCode?: string;
 }
@@ -424,8 +421,6 @@ export async function generateAutomationWorkflowFromPrompt(
       actions: [],
       workflowGraph: { nodes: [], edges: [] },
       nodeExplanations: [],
-      provider: aiRes.provider,
-      model: aiRes.model,
       error: aiRes.error || "Failed to generate workflow with AI.",
       errorCode: aiRes.errorCode,
     };
@@ -445,10 +440,7 @@ export async function generateAutomationWorkflowFromPrompt(
       actions: validated.actions,
       workflowGraph: validated.workflowGraph,
       nodeExplanations: validated.nodeExplanations,
-      provider: aiRes.provider,
-      model: aiRes.model,
       totalTokens: aiRes.totalTokens,
-      estimatedCostUsd: aiRes.estimatedCostUsd,
     };
   } catch (validationErr) {
     return {
@@ -463,8 +455,6 @@ export async function generateAutomationWorkflowFromPrompt(
       actions: [],
       workflowGraph: { nodes: [], edges: [] },
       nodeExplanations: [],
-      provider: aiRes.provider,
-      model: aiRes.model,
       error:
         validationErr instanceof Error
           ? validationErr.message

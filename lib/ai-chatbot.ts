@@ -472,7 +472,7 @@ export async function handleInboundChatbotMessage(
     return { handled: false, action: "skipped", reason: "Global AI is disabled." };
   }
 
-  const config = await getOrganizationAIConfig(params.organizationId, db, env);
+  const config = await getOrganizationAIConfig(params.organizationId, db);
   if (!config.enabled || !config.chatbotEnabled) {
     return { handled: false, action: "skipped", reason: "Organization AI chatbot is disabled." };
   }
@@ -771,9 +771,8 @@ export async function testChatbotReply(
   deps: AIEngineDeps = {}
 ) {
   const db = deps.db || prisma;
-  const env = deps.env || process.env;
   const text = (params.message || "").trim();
-  const config = await getOrganizationAIConfig(params.organizationId, db, env);
+  const config = await getOrganizationAIConfig(params.organizationId, db);
 
   if (isOptOutMessage(text)) {
     return {
@@ -783,10 +782,7 @@ export async function testChatbotReply(
       optedOut: true,
       usedFallback: false,
       knowledgeSourcesUsed: 0,
-      provider: config.provider,
-      model: config.model,
       totalTokens: 0,
-      estimatedCostUsd: 0,
     };
   }
 
@@ -800,10 +796,7 @@ export async function testChatbotReply(
       windowBlocked: true,
       usedFallback: false,
       knowledgeSourcesUsed: 0,
-      provider: config.provider,
-      model: config.model,
       totalTokens: 0,
-      estimatedCostUsd: 0,
     };
   }
 
@@ -818,10 +811,7 @@ export async function testChatbotReply(
       handoffReason: `Matched handoff keyword: "${matchedKw}"`,
       usedFallback: false,
       knowledgeSourcesUsed: 0,
-      provider: config.provider,
-      model: config.model,
       totalTokens: 0,
-      estimatedCostUsd: 0,
     };
   }
 
@@ -849,8 +839,6 @@ export async function testChatbotReply(
       error: aiResult.error || "AI test request failed.",
       errorCode: aiResult.errorCode,
       fallbackPreview: config.fallbackResponse,
-      provider: aiResult.provider,
-      model: aiResult.model,
       knowledgeSourcesUsed: kb.entries.length + kb.documents.length,
     };
   }
@@ -863,10 +851,7 @@ export async function testChatbotReply(
     handoffReason: parsed.handoffReason,
     usedFallback: false,
     knowledgeSourcesUsed: kb.entries.length + kb.documents.length,
-    provider: aiResult.provider,
-    model: aiResult.model,
     totalTokens: aiResult.totalTokens,
-    estimatedCostUsd: aiResult.estimatedCostUsd,
     latencyMs: aiResult.latencyMs,
   };
 }

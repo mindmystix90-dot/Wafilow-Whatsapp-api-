@@ -3,24 +3,26 @@ import { z } from "zod";
 import { handleAuthError, requireActiveUserSession } from "@/lib/admin-auth";
 import { runInboxMessageAssistant } from "@/lib/ai-inbox-assistant";
 
-const inboxAssistSchema = z.object({
-  contactId: z.string().trim().min(1),
-  environment: z.enum(["production", "sandbox"]).optional(),
-  action: z.enum([
-    "generate_reply",
-    "improve_writing",
-    "make_professional",
-    "make_friendly",
-    "make_shorter",
-    "make_detailed",
-    "translate",
-    "fix_grammar",
-    "summarize_conversation",
-    "suggest_next_response",
-  ]),
-  draftText: z.string().max(4000).optional(),
-  targetLanguage: z.string().trim().max(40).optional(),
-});
+const inboxAssistSchema = z
+  .object({
+    contactId: z.string().trim().min(1),
+    environment: z.enum(["production", "sandbox"]).optional(),
+    action: z.enum([
+      "generate_reply",
+      "improve_writing",
+      "make_professional",
+      "make_friendly",
+      "make_shorter",
+      "make_detailed",
+      "translate",
+      "fix_grammar",
+      "summarize_conversation",
+      "suggest_next_response",
+    ]),
+    draftText: z.string().max(4000).optional(),
+    targetLanguage: z.string().trim().max(40).optional(),
+  })
+  .strict();
 
 export async function POST(req: NextRequest) {
   try {

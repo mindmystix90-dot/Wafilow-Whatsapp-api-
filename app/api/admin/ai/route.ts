@@ -6,59 +6,87 @@ import { recordAuditLog } from "@/lib/audit-log";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
 import { getMonthStart } from "@/lib/quota";
 import {
-  getAIProviderStatus,
-  isGlobalAIEnabled,
+  clearCentralAICredential,
+  getCentralAIAdminStatus,
+  setCentralAICredential,
   setGlobalAIEnabled,
+  testCentralAIConnection,
+  updateCentralAIConfig,
+  validateCentralModelSelection,
 } from "@/lib/ai-engine";
 
 const adminAiPatchSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("toggle_global"),
-    enabled: z.boolean(),
-  }),
-  z.object({
-    action: z.literal("update_org_limits"),
-    organizationId: z.string().trim().min(1),
-    enabled: z.boolean().optional(),
-    monthlyTokenLimit: z.number().int().min(0).max(50_000_000).optional(),
-    monthlyRequestLimit: z.number().int().min(0).max(1_000_000).optional(),
-  }),
+  z
+    .object({
+      action: z.literal("toggle_global"),
+      enabled: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("update_central_config"),
+      provider: z.enum(["gemini", "openai"]),
+      model: z.string().trim().min(1).max(80),
+      globalMonthlySpendLimitUsd: z.number().min(0).max(1_000_000).optional(),
+      globalRateLimitPerMin: z.number().int().min(1).max(100_000).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("set_credential"),
+      provider: z.enum(["gemini", "openai"]),
+      apiKey: z.string().trim().min(10, "Credential must be at least 10 characters.").max(512),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("clear_credential"),
+      provider: z.enum(["gemini", "openai"]),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("update_org_limits"),
+      organizationId: z.string().trim().min(1),
+      enabled: z.boolean().optional(),
+      monthlyTokenLimit: z.number().int().min(0).max(50_000_000).optional(),
+      monthlyRequestLimit: z.number().int().min(0).max(1_000_000).optional(),
+    })
+    .strict(),
 ]);
 
 export async function GET() {
   try {
     await requireSuperAdmin();
     const monthStart = getMonthStart();
-    const providerStatus = getAIProviderStatus();
-    const globalEnabled = await isGlobalAIEnabled();
+    const centralConfig = await getCentralAIAdminStatus();
 
-    const orgs = await prisma.organization.findMany({
-      select: { id: true, name: true, planTier: true, status: true },
-      orderBy: { createdAt: "desc" },
-    }).catch(async (err) => {
-      if (isMissingTableOrColumnError(err)) {
-        const base = await prisma.organization.findMany({
-          select: { id: true, name: true },
-          orderBy: { createdAt: "desc" },
-        });
-        return base.map((o) => ({ ...o, planTier: "starter", status: "active" }));
-      }
-      throw err;
-    });
+    const orgs = await prisma.organization
+      .findMany({
+        select: { id: true, name: true, planTier: true, status: true },
+        orderBy: { createdAt: "desc" },
+      })
+      .catch(async (err) => {
+        if (isMissingTableOrColumnError(err)) {
+          const base = await prisma.organization.findMany({
+            select: { id: true, name: true },
+            orderBy: { createdAt: "desc" },
+          });
+          return base.map((o) => ({ ...o, planTier: "starter", status: "active" }));
+        }
+        throw err;
+      });
 
     let configs: Array<{
       organizationId: string;
       enabled: boolean;
       chatbotEnabled: boolean;
-      provider: string;
-      model: string;
       monthlyTokenLimit: number;
       monthlyRequestLimit: number;
     }> = [];
     let monthUsages: Array<{
       organizationId: string;
       provider: string;
-      model: string;
       feature: string;
       totalTokens: number;
       estimatedCostUsd: number;
@@ -73,8 +101,6 @@ export async function GET() {
             organizationId: true,
             enabled: true,
             chatbotEnabled: true,
-            provider: true,
-            model: true,
             monthlyTokenLimit: true,
             monthlyRequestLimit: true,
           },
@@ -84,7 +110,6 @@ export async function GET() {
           select: {
             organizationId: true,
             provider: true,
-            model: true,
             feature: true,
             totalTokens: true,
             estimatedCostUsd: true,
@@ -156,20 +181,18 @@ export async function GET() {
         orgStatus: org.status,
         aiEnabled: cfg?.enabled ?? false,
         chatbotEnabled: cfg?.chatbotEnabled ?? false,
-        provider: cfg?.provider ?? providerStatus.defaultProvider,
-        model: cfg?.model ?? providerStatus.defaultModel,
         monthlyTokenLimit: cfg?.monthlyTokenLimit ?? 500_000,
         monthlyRequestLimit: cfg?.monthlyRequestLimit ?? 2_000,
         monthUsage: usage,
       };
     });
 
-    // Note: API keys are NEVER exposed to any client, including Super Admins.
+    // Security invariant: raw API credentials and ciphertexts are NEVER included in responses.
     return NextResponse.json({
       success: true,
       schemaReady,
-      globalEnabled,
-      providerStatus,
+      globalEnabled: centralConfig.globalEnabled,
+      centralConfig,
       monthStart: monthStart.toISOString(),
       aggregate: {
         totalRequests,
@@ -188,17 +211,21 @@ export async function GET() {
 export async function PATCH(req: NextRequest) {
   try {
     const admin = await requireSuperAdmin();
+    const actor = admin.adminEmail || admin.adminId;
     const body = await req.json().catch(() => null);
     const parsed = adminAiPatchSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { success: false, error: parsed.error.issues[0]?.message || "Invalid Super Admin AI payload." },
+        {
+          success: false,
+          error: parsed.error.issues[0]?.message || "Invalid Super Admin AI payload.",
+        },
         { status: 400 }
       );
     }
 
     if (parsed.data.action === "toggle_global") {
-      await setGlobalAIEnabled(parsed.data.enabled, admin.adminEmail || admin.adminId);
+      await setGlobalAIEnabled(parsed.data.enabled, actor);
       await recordAuditLog({
         actorId: admin.adminId,
         actorEmail: admin.adminEmail,
@@ -214,6 +241,110 @@ export async function PATCH(req: NextRequest) {
       });
     }
 
+    if (parsed.data.action === "update_central_config") {
+      const modelCheck = validateCentralModelSelection(
+        parsed.data.provider,
+        parsed.data.model
+      );
+      if (!modelCheck.valid) {
+        return NextResponse.json(
+          { success: false, error: modelCheck.error || "Unsupported model selected." },
+          { status: 400 }
+        );
+      }
+
+      const updated = await updateCentralAIConfig(
+        {
+          provider: parsed.data.provider,
+          model: modelCheck.model,
+          globalMonthlySpendLimitUsd: parsed.data.globalMonthlySpendLimitUsd,
+          globalRateLimitPerMin: parsed.data.globalRateLimitPerMin,
+        },
+        actor
+      );
+
+      await recordAuditLog({
+        actorId: admin.adminId,
+        actorEmail: admin.adminEmail,
+        action: "AI_CENTRAL_CONFIG_UPDATE",
+        targetType: "SYSTEM",
+        targetId: "ai_platform",
+        details: {
+          provider: updated.provider,
+          model: updated.model,
+          globalMonthlySpendLimitUsd: updated.globalMonthlySpendLimitUsd,
+          globalRateLimitPerMin: updated.globalRateLimitPerMin,
+        },
+      }).catch(() => {});
+
+      return NextResponse.json({
+        success: true,
+        centralConfig: await getCentralAIAdminStatus(),
+      });
+    }
+
+    if (parsed.data.action === "set_credential") {
+      try {
+        const status = await setCentralAICredential(
+          parsed.data.provider,
+          parsed.data.apiKey,
+          actor
+        );
+        // Never include raw credential or ciphertext in audit logs or responses
+        await recordAuditLog({
+          actorId: admin.adminId,
+          actorEmail: admin.adminEmail,
+          action: "AI_CENTRAL_CREDENTIAL_UPDATED",
+          targetType: "SYSTEM",
+          targetId: `ai_credential_${parsed.data.provider}`,
+          details: {
+            provider: parsed.data.provider,
+            source: status.source,
+            maskedIndicator: status.maskedIndicator,
+          },
+        }).catch(() => {});
+
+        return NextResponse.json({
+          success: true,
+          provider: parsed.data.provider,
+          credentialStatus: status,
+        });
+      } catch (credErr) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              credErr instanceof Error
+                ? credErr.message
+                : "Failed to store central AI credential.",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    if (parsed.data.action === "clear_credential") {
+      const status = await clearCentralAICredential(parsed.data.provider);
+      await recordAuditLog({
+        actorId: admin.adminId,
+        actorEmail: admin.adminEmail,
+        action: "AI_CENTRAL_CREDENTIAL_CLEARED",
+        targetType: "SYSTEM",
+        targetId: `ai_credential_${parsed.data.provider}`,
+        details: {
+          provider: parsed.data.provider,
+          fallbackSource: status.source,
+        },
+      }).catch(() => {});
+
+      return NextResponse.json({
+        success: true,
+        provider: parsed.data.provider,
+        credentialStatus: status,
+      });
+    }
+
+    // update_org_limits
     const { organizationId, enabled, monthlyTokenLimit, monthlyRequestLimit } = parsed.data;
     const orgExists = await prisma.organization.findUnique({
       where: { id: organizationId },
@@ -224,7 +355,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     const updateFields: Record<string, unknown> = {
-      updatedBy: admin.adminEmail || admin.adminId,
+      updatedBy: actor,
     };
     if (enabled !== undefined) updateFields.enabled = enabled;
     if (monthlyTokenLimit !== undefined) updateFields.monthlyTokenLimit = monthlyTokenLimit;
@@ -238,7 +369,7 @@ export async function PATCH(req: NextRequest) {
           enabled: enabled ?? false,
           monthlyTokenLimit: monthlyTokenLimit ?? 500_000,
           monthlyRequestLimit: monthlyRequestLimit ?? 2_000,
-          updatedBy: admin.adminEmail || admin.adminId,
+          updatedBy: actor,
         },
         update: updateFields,
         select: {
@@ -272,6 +403,42 @@ export async function PATCH(req: NextRequest) {
       }
       throw dbErr;
     }
+  } catch (error) {
+    return handleAuthError(error);
+  }
+}
+
+/**
+ * Super Admin-only safe connection test.
+ * Returns ONLY success/failure, latencyMs, errorCategory, and safe message.
+ */
+export async function POST() {
+  try {
+    const admin = await requireSuperAdmin();
+    const result = await testCentralAIConnection();
+
+    await recordAuditLog({
+      actorId: admin.adminId,
+      actorEmail: admin.adminEmail,
+      action: "AI_CENTRAL_CONNECTION_TEST",
+      targetType: "SYSTEM",
+      targetId: "ai_platform",
+      details: {
+        success: result.success,
+        latencyMs: result.latencyMs,
+        errorCategory: result.errorCategory || null,
+      },
+    }).catch(() => {});
+
+    return NextResponse.json(
+      {
+        success: result.success,
+        latencyMs: result.latencyMs,
+        errorCategory: result.errorCategory || null,
+        message: result.message,
+      },
+      { status: result.success ? 200 : 502 }
+    );
   } catch (error) {
     return handleAuthError(error);
   }

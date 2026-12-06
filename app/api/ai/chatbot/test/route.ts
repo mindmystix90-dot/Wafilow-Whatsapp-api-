@@ -3,19 +3,21 @@ import { z } from "zod";
 import { handleAuthError, requireActiveUserSession } from "@/lib/admin-auth";
 import { testChatbotReply } from "@/lib/ai-chatbot";
 
-const testChatbotSchema = z.object({
-  message: z.string().trim().min(1).max(2000),
-  history: z
-    .array(
-      z.object({
-        role: z.enum(["user", "assistant"]),
-        content: z.string().max(2000),
-      })
-    )
-    .max(12)
-    .optional(),
-  simulateWindowClosed: z.boolean().optional(),
-});
+const testChatbotSchema = z
+  .object({
+    message: z.string().trim().min(1).max(2000),
+    history: z
+      .array(
+        z.object({
+          role: z.enum(["user", "assistant"]),
+          content: z.string().max(2000),
+        })
+      )
+      .max(12)
+      .optional(),
+    simulateWindowClosed: z.boolean().optional(),
+  })
+  .strict();
 
 export async function POST(req: NextRequest) {
   try {

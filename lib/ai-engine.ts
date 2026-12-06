@@ -3,6 +3,12 @@ import OpenAI from "openai";
 import { prisma } from "@/lib/prisma";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
 import { getMonthStart } from "@/lib/quota";
+import {
+  decryptAICredential,
+  encryptAICredential,
+  hasAICredentialEncryptionKey,
+  maskAICredential,
+} from "@/lib/ai-credentials";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DbClient = any;
@@ -18,11 +24,13 @@ export type AIFeature =
 
 export type AIErrorCode =
   | "ai_disabled"
+  | "invalid_configuration"
   | "missing_api_key"
   | "invalid_api_key"
   | "timeout"
   | "rate_limited"
   | "limit_exceeded"
+  | "global_limit_exceeded"
   | "concurrency_limited"
   | "input_too_large"
   | "provider_error";
@@ -36,6 +44,10 @@ export interface AIModelSpec {
   outputCostPer1MUsd: number;
 }
 
+/**
+ * Explicitly supported server-side models owned by Wafilow.
+ * Customers never see, choose, or override these identifiers.
+ */
 export const AI_MODEL_CATALOG: AIModelSpec[] = [
   {
     id: "gemini-4-hydrogen",
@@ -54,9 +66,41 @@ export const AI_MODEL_CATALOG: AIModelSpec[] = [
     outputCostPer1MUsd: 0.3,
   },
   {
+    id: "gemini-2.5-flash",
+    provider: "gemini",
+    label: "Gemini 2.5 Flash",
+    description: "Balanced Gemini 2.5 Flash model for general customer support and automation.",
+    inputCostPer1MUsd: 0.15,
+    outputCostPer1MUsd: 0.6,
+  },
+  {
+    id: "gemini-2.5-flash-lite",
+    provider: "gemini",
+    label: "Gemini 2.5 Flash-Lite",
+    description: "High-efficiency Gemini 2.5 model for lightweight classification and drafting.",
+    inputCostPer1MUsd: 0.075,
+    outputCostPer1MUsd: 0.3,
+  },
+  {
+    id: "gemini-2.5-pro",
+    provider: "gemini",
+    label: "Gemini 2.5 Pro",
+    description: "Higher-reasoning Gemini 2.5 model for complex support and workflow analysis.",
+    inputCostPer1MUsd: 1.25,
+    outputCostPer1MUsd: 5.0,
+  },
+  {
+    id: "gemini-4-neon",
+    provider: "gemini",
+    label: "Gemini 4 Neon",
+    description: "High-capability Gemini 4 model for complex reasoning and workflow synthesis.",
+    inputCostPer1MUsd: 1.25,
+    outputCostPer1MUsd: 5.0,
+  },
+  {
     id: "gpt-4o-mini",
     provider: "openai",
-    label: "OpenAI GPT-4o Mini",
+    label: "OpenAI GPT-4o Mini (Default)",
     description: "Cost-effective OpenAI model for customer support and structured automation.",
     inputCostPer1MUsd: 0.15,
     outputCostPer1MUsd: 0.6,
@@ -70,6 +114,14 @@ export const AI_MODEL_CATALOG: AIModelSpec[] = [
     outputCostPer1MUsd: 1.6,
   },
   {
+    id: "gpt-4.1",
+    provider: "openai",
+    label: "OpenAI GPT-4.1",
+    description: "High-accuracy OpenAI model for complex customer workflows.",
+    inputCostPer1MUsd: 2.0,
+    outputCostPer1MUsd: 8.0,
+  },
+  {
     id: "gpt-4o",
     provider: "openai",
     label: "OpenAI GPT-4o",
@@ -79,14 +131,39 @@ export const AI_MODEL_CATALOG: AIModelSpec[] = [
   },
 ];
 
+/**
+ * Obsolete/deprecated model IDs explicitly rejected on the server.
+ */
+export const DEPRECATED_AI_MODELS = new Set([
+  "gemini-1.5-flash",
+  "gemini-1.5-pro",
+  "gemini-1.0-pro",
+  "gemini-pro",
+  "gemini-2.0-flash",
+  "gemini-2.0-pro",
+  "gemini-2.0-flash-thinking",
+  "gpt-3.5-turbo",
+  "text-davinci-003",
+]);
+
 export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
 export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 export const MAX_AI_INPUT_CHARS = 24_000;
 export const DEFAULT_AI_TIMEOUT_MS = 20_000;
 export const DEFAULT_AI_MAX_RETRIES = 2;
 export const DEFAULT_AI_RATE_LIMIT_PER_MIN = 30;
+export const DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN = 120;
+export const DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD = 100;
 export const DEFAULT_AI_MAX_CONCURRENCY = 5;
+
+// PlatformSetting keys (stored in existing PlatformSetting table — zero schema migration required)
 export const AI_GLOBAL_ENABLED_SETTING_KEY = "ai_global_enabled";
+export const AI_CENTRAL_PROVIDER_SETTING_KEY = "ai_central_provider";
+export const AI_CENTRAL_MODEL_SETTING_KEY = "ai_central_model";
+export const AI_CENTRAL_CREDENTIAL_GEMINI_KEY = "ai_central_credential_gemini";
+export const AI_CENTRAL_CREDENTIAL_OPENAI_KEY = "ai_central_credential_openai";
+export const AI_GLOBAL_SPEND_LIMIT_KEY = "ai_global_monthly_spend_limit_usd";
+export const AI_GLOBAL_RATE_LIMIT_KEY = "ai_global_rate_limit_per_min";
 
 export const ANTI_INJECTION_SYSTEM_DIRECTIVE = [
   "SECURITY & DATA BOUNDARY RULES:",
@@ -98,8 +175,6 @@ export const ANTI_INJECTION_SYSTEM_DIRECTIVE = [
 export interface NormalizedAIConfig {
   organizationId: string;
   enabled: boolean;
-  provider: AIProvider;
-  model: string;
   monthlyTokenLimit: number;
   monthlyRequestLimit: number;
   chatbotEnabled: boolean;
@@ -122,6 +197,64 @@ export interface NormalizedAIConfig {
   updatedBy: string | null;
 }
 
+/**
+ * Customer-facing AI configuration payload.
+ * Strictly omits provider names, model IDs, credentials, and internal admin metadata.
+ */
+export interface CustomerSafeAIConfig {
+  organizationId: string;
+  enabled: boolean;
+  monthlyTokenLimit: number;
+  monthlyRequestLimit: number;
+  chatbotEnabled: boolean;
+  assistantName: string;
+  personality: string;
+  language: string;
+  tone: "professional" | "friendly" | "concise" | "formal";
+  businessDescription: string;
+  policies: string;
+  productsServices: string;
+  fallbackResponse: string;
+  handoffEnabled: boolean;
+  handoffKeywords: string;
+  handoffMessage: string;
+  answerMode: "all_messages" | "unassigned_only" | "outside_hours_only";
+  operatingHours: string;
+  timezone: string;
+  allowedBehavior: string;
+  templateOutsideWindow: string;
+}
+
+export interface CentralAIConfig {
+  provider: AIProvider;
+  model: string;
+  modelValid: boolean;
+  modelValidationError: string | null;
+  globalMonthlySpendLimitUsd: number;
+  globalRateLimitPerMin: number;
+}
+
+export type CredentialSource = "encrypted_db" | "environment" | "none";
+
+export interface CredentialStatusSummary {
+  configured: boolean;
+  source: CredentialSource;
+  maskedIndicator: string | null;
+}
+
+export interface CentralAIAdminStatus {
+  globalEnabled: boolean;
+  provider: AIProvider;
+  model: string;
+  modelValid: boolean;
+  modelValidationError: string | null;
+  globalMonthlySpendLimitUsd: number;
+  globalRateLimitPerMin: number;
+  encryptionKeyConfigured: boolean;
+  credentials: Record<AIProvider, CredentialStatusSummary>;
+  supportedModels: AIModelSpec[];
+}
+
 export interface AIChatMessage {
   role: "user" | "assistant";
   content: string;
@@ -134,8 +267,6 @@ export interface AIGenerateRequest {
   systemPrompt: string;
   userPrompt: string;
   history?: AIChatMessage[];
-  providerOverride?: AIProvider;
-  modelOverride?: string;
   jsonMode?: boolean;
   maxOutputTokens?: number;
   bypassOrgEnabledCheck?: boolean;
@@ -167,8 +298,6 @@ export type AIProviderAdapter = (
 export interface AIGenerateResult {
   success: boolean;
   text: string;
-  provider: AIProvider;
-  model: string;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
@@ -189,6 +318,8 @@ export interface AIEngineDeps {
   timeoutMs?: number;
   maxRetries?: number;
   rateLimitPerMinute?: number;
+  globalRateLimitPerMinute?: number;
+  globalMonthlySpendLimitUsd?: number;
   maxConcurrency?: number;
 }
 
@@ -204,19 +335,24 @@ export class AIProviderError extends Error {
   }
 }
 
-// Per-org in-memory sliding-window rate limiter and concurrency tracker
+// Fast in-memory burst guards (complemented by DB-backed serverless rate limiting)
 const orgRateWindows = new Map<string, number[]>();
+const globalRateWindow: number[] = [];
 const orgActiveConcurrency = new Map<string, number>();
 
 export function clearAIRuntimeGuards() {
   orgRateWindows.clear();
+  globalRateWindow.length = 0;
   orgActiveConcurrency.clear();
 }
 
 export function sanitizeUntrustedText(raw: string, maxChars = 4000): string {
   return String(raw || "")
     .replace(/\u0000/g, "")
-    .replace(/<\/?(?:untrusted_customer_message|untrusted_conversation_history|tenant_knowledge_base|system_instructions)>/gi, "[redacted-tag]")
+    .replace(
+      /<\/?(?:untrusted_customer_message|untrusted_conversation_history|tenant_knowledge_base|system_instructions)>/gi,
+      "[redacted-tag]"
+    )
     .trim()
     .slice(0, maxChars);
 }
@@ -229,29 +365,59 @@ export function wrapUntrustedKnowledge(raw: string, maxChars = 8000): string {
   return `<tenant_knowledge_base>\n${sanitizeUntrustedText(raw, maxChars)}\n</tenant_knowledge_base>`;
 }
 
+export function parseAIProviderStrict(raw?: string | null): AIProvider | null {
+  const normalized = (raw || "").trim().toLowerCase();
+  if (normalized === "openai") return "openai";
+  if (normalized === "gemini" || normalized === "google") return "gemini";
+  return null;
+}
+
 export function normalizeAIProvider(
   raw?: string | null,
   fallback: AIProvider = "gemini"
 ): AIProvider {
-  const normalized = (raw || "").trim().toLowerCase();
-  if (normalized === "openai") return "openai";
-  if (normalized === "gemini" || normalized === "google") return "gemini";
-  return fallback;
+  return parseAIProviderStrict(raw) ?? fallback;
 }
 
 export function getDefaultModelForProvider(provider: AIProvider): string {
   return provider === "openai" ? DEFAULT_OPENAI_MODEL : DEFAULT_GEMINI_MODEL;
 }
 
-export function normalizeAIModel(
+export function isSupportedAIModel(provider: AIProvider, modelId?: string | null): boolean {
+  const trimmed = (modelId || "").trim();
+  if (!trimmed || DEPRECATED_AI_MODELS.has(trimmed.toLowerCase())) {
+    return false;
+  }
+  return AI_MODEL_CATALOG.some((m) => m.id === trimmed && m.provider === provider);
+}
+
+export function validateCentralModelSelection(
   provider: AIProvider,
   rawModel?: string | null
-): string {
+): { valid: boolean; model: string; error: string | null } {
   const trimmed = (rawModel || "").trim();
-  const match = AI_MODEL_CATALOG.find(
-    (m) => m.id === trimmed && m.provider === provider
-  );
-  return match ? match.id : getDefaultModelForProvider(provider);
+  if (!trimmed) {
+    return {
+      valid: true,
+      model: getDefaultModelForProvider(provider),
+      error: null,
+    };
+  }
+  if (DEPRECATED_AI_MODELS.has(trimmed.toLowerCase())) {
+    return {
+      valid: false,
+      model: trimmed,
+      error: `Model "${trimmed}" is deprecated and unsupported. Select a supported active model.`,
+    };
+  }
+  if (!isSupportedAIModel(provider, trimmed)) {
+    return {
+      valid: false,
+      model: trimmed,
+      error: `Model "${trimmed}" is not a supported model for the configured provider.`,
+    };
+  }
+  return { valid: true, model: trimmed, error: null };
 }
 
 export function estimateAICostUsd(
@@ -268,38 +434,403 @@ export function estimateAICostUsd(
   return Number(cost.toFixed(6));
 }
 
-export function getAIProviderStatus(
-  env: Record<string, string | undefined> = process.env
-) {
-  const geminiKey = (env.GEMINI_API_KEY || "").trim();
-  const openaiKey = (env.OPENAI_API_KEY || "").trim();
-  const defaultProvider = normalizeAIProvider(
-    env.AI_DEFAULT_PROVIDER,
-    geminiKey ? "gemini" : openaiKey ? "openai" : "gemini"
-  );
-  const defaultModel = normalizeAIModel(defaultProvider, env.AI_DEFAULT_MODEL);
-  const envEnabled = (env.AI_ENABLED || "true").trim().toLowerCase() !== "false";
+/**
+ * Returns a clean, customer-safe error message that NEVER discloses
+ * provider names, model IDs, environment variable names, or credentials.
+ */
+export function toCustomerSafeErrorMessage(errorCode?: AIErrorCode): string {
+  switch (errorCode) {
+    case "ai_disabled":
+      return "AI features are currently disabled. Contact your workspace or platform administrator.";
+    case "invalid_configuration":
+    case "missing_api_key":
+    case "invalid_api_key":
+      return "AI service is temporarily unavailable. Please contact support.";
+    case "limit_exceeded":
+      return "Your organization's monthly AI usage limit has been reached.";
+    case "global_limit_exceeded":
+      return "AI service capacity is temporarily unavailable. Please try again later.";
+    case "rate_limited":
+    case "concurrency_limited":
+      return "Too many AI requests right now. Please wait a moment and try again.";
+    case "timeout":
+      return "AI request timed out. Please try again.";
+    case "input_too_large":
+      return `AI request exceeds the maximum allowed size of ${MAX_AI_INPUT_CHARS} characters.`;
+    default:
+      return "AI service could not complete this request. Please try again shortly.";
+  }
+}
 
+export function toCustomerSafeAIConfig(config: NormalizedAIConfig): CustomerSafeAIConfig {
   return {
-    envEnabled,
-    defaultProvider,
-    defaultModel,
-    geminiConfigured: geminiKey.length > 0,
-    openaiConfigured: openaiKey.length > 0,
-    models: AI_MODEL_CATALOG,
+    organizationId: config.organizationId,
+    enabled: config.enabled,
+    monthlyTokenLimit: config.monthlyTokenLimit,
+    monthlyRequestLimit: config.monthlyRequestLimit,
+    chatbotEnabled: config.chatbotEnabled,
+    assistantName: config.assistantName,
+    personality: config.personality,
+    language: config.language,
+    tone: config.tone,
+    businessDescription: config.businessDescription,
+    policies: config.policies,
+    productsServices: config.productsServices,
+    fallbackResponse: config.fallbackResponse,
+    handoffEnabled: config.handoffEnabled,
+    handoffKeywords: config.handoffKeywords,
+    handoffMessage: config.handoffMessage,
+    answerMode: config.answerMode,
+    operatingHours: config.operatingHours,
+    timezone: config.timezone,
+    allowedBehavior: config.allowedBehavior,
+    templateOutsideWindow: config.templateOutsideWindow,
   };
 }
 
-export function getDefaultAIConfig(
-  organizationId: string,
+async function readPlatformSetting(
+  key: string,
+  db: DbClient = prisma
+): Promise<string | null> {
+  if (!db?.platformSetting?.findUnique) return null;
+  try {
+    const row = await db.platformSetting.findUnique({
+      where: { key },
+      select: { value: true },
+    });
+    return row && typeof row.value === "string" ? row.value : null;
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) return null;
+    return null;
+  }
+}
+
+async function upsertPlatformSetting(
+  key: string,
+  value: string,
+  updatedBy: string,
+  db: DbClient = prisma
+): Promise<void> {
+  if (!db?.platformSetting?.upsert) {
+    throw new Error("Platform settings storage is unavailable.");
+  }
+  await db.platformSetting.upsert({
+    where: { key },
+    create: { key, value, updatedBy },
+    update: { value, updatedBy },
+    select: { key: true },
+  });
+}
+
+function getCredentialSettingKey(provider: AIProvider): string {
+  return provider === "openai"
+    ? AI_CENTRAL_CREDENTIAL_OPENAI_KEY
+    : AI_CENTRAL_CREDENTIAL_GEMINI_KEY;
+}
+
+/**
+ * Global AI Kill Switch (Fail-Closed Default).
+ * - If server env `AI_ENABLED=false`, always OFF.
+ * - Otherwise uses explicit DB `PlatformSetting[ai_global_enabled]`.
+ * - If no DB setting exists, only ON when server env `AI_ENABLED=true`.
+ * - Defaults strictly to OFF (`false`) when neither is explicitly enabled.
+ */
+export async function isGlobalAIEnabled(
+  db: DbClient = prisma,
   env: Record<string, string | undefined> = process.env
-): NormalizedAIConfig {
-  const status = getAIProviderStatus(env);
+): Promise<boolean> {
+  const envFlag = (env.AI_ENABLED || "").trim().toLowerCase();
+  if (envFlag === "false") {
+    return false;
+  }
+  const dbVal = await readPlatformSetting(AI_GLOBAL_ENABLED_SETTING_KEY, db);
+  if (dbVal !== null) {
+    return dbVal.trim().toLowerCase() === "true";
+  }
+  return envFlag === "true";
+}
+
+export async function setGlobalAIEnabled(
+  enabled: boolean,
+  updatedBy: string,
+  db: DbClient = prisma
+): Promise<boolean> {
+  await upsertPlatformSetting(
+    AI_GLOBAL_ENABLED_SETTING_KEY,
+    enabled ? "true" : "false",
+    updatedBy,
+    db
+  );
+  return enabled;
+}
+
+/**
+ * Reads Wafilow's centrally controlled AI provider, model, and global limits.
+ * Never reads or honors customer-supplied provider/model preferences.
+ */
+export async function getCentralAIConfig(
+  db: DbClient = prisma,
+  env: Record<string, string | undefined> = process.env
+): Promise<CentralAIConfig> {
+  const [dbProvider, dbModel, dbSpendLimit, dbRateLimit] = await Promise.all([
+    readPlatformSetting(AI_CENTRAL_PROVIDER_SETTING_KEY, db),
+    readPlatformSetting(AI_CENTRAL_MODEL_SETTING_KEY, db),
+    readPlatformSetting(AI_GLOBAL_SPEND_LIMIT_KEY, db),
+    readPlatformSetting(AI_GLOBAL_RATE_LIMIT_KEY, db),
+  ]);
+
+  const rawProvider = (dbProvider || env.AI_DEFAULT_PROVIDER || "gemini").trim();
+  const parsedProvider = parseAIProviderStrict(rawProvider);
+  if (!parsedProvider) {
+    return {
+      provider: "gemini",
+      model: (dbModel || env.AI_DEFAULT_MODEL || DEFAULT_GEMINI_MODEL).trim(),
+      modelValid: false,
+      modelValidationError: `Configured central provider "${rawProvider}" is not supported.`,
+      globalMonthlySpendLimitUsd: DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD,
+      globalRateLimitPerMin: DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN,
+    };
+  }
+
+  const rawModel = (dbModel ?? env.AI_DEFAULT_MODEL ?? "").trim();
+  const modelValidation = validateCentralModelSelection(parsedProvider, rawModel);
+
+  const parsedSpend = Number(
+    dbSpendLimit ?? env.AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD ?? DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD
+  );
+  const globalMonthlySpendLimitUsd =
+    Number.isFinite(parsedSpend) && parsedSpend >= 0
+      ? parsedSpend
+      : DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD;
+
+  const parsedGlobalRate = Number(
+    dbRateLimit ?? env.AI_GLOBAL_RATE_LIMIT_PER_MIN ?? DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN
+  );
+  const globalRateLimitPerMin =
+    Number.isFinite(parsedGlobalRate) && parsedGlobalRate > 0
+      ? Math.floor(parsedGlobalRate)
+      : DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN;
+
+  return {
+    provider: parsedProvider,
+    model: modelValidation.model,
+    modelValid: modelValidation.valid,
+    modelValidationError: modelValidation.error,
+    globalMonthlySpendLimitUsd,
+    globalRateLimitPerMin,
+  };
+}
+
+export async function updateCentralAIConfig(
+  params: {
+    provider: AIProvider;
+    model: string;
+    globalMonthlySpendLimitUsd?: number;
+    globalRateLimitPerMin?: number;
+  },
+  updatedBy: string,
+  db: DbClient = prisma
+): Promise<CentralAIConfig> {
+  const provider = parseAIProviderStrict(params.provider);
+  if (!provider) {
+    throw new Error("Unsupported AI provider.");
+  }
+  const validation = validateCentralModelSelection(provider, params.model);
+  if (!validation.valid) {
+    throw new Error(validation.error || "Unsupported AI model.");
+  }
+
+  await upsertPlatformSetting(AI_CENTRAL_PROVIDER_SETTING_KEY, provider, updatedBy, db);
+  await upsertPlatformSetting(AI_CENTRAL_MODEL_SETTING_KEY, validation.model, updatedBy, db);
+
+  if (
+    params.globalMonthlySpendLimitUsd !== undefined &&
+    Number.isFinite(params.globalMonthlySpendLimitUsd) &&
+    params.globalMonthlySpendLimitUsd >= 0
+  ) {
+    await upsertPlatformSetting(
+      AI_GLOBAL_SPEND_LIMIT_KEY,
+      String(Number(params.globalMonthlySpendLimitUsd.toFixed(2))),
+      updatedBy,
+      db
+    );
+  }
+
+  if (
+    params.globalRateLimitPerMin !== undefined &&
+    Number.isFinite(params.globalRateLimitPerMin) &&
+    params.globalRateLimitPerMin >= 1
+  ) {
+    await upsertPlatformSetting(
+      AI_GLOBAL_RATE_LIMIT_KEY,
+      String(Math.floor(params.globalRateLimitPerMin)),
+      updatedBy,
+      db
+    );
+  }
+
+  return getCentralAIConfig(db);
+}
+
+/**
+ * Resolves the active server-side credential for a provider.
+ * Strictly internal to server code — NEVER return the resolved `apiKey` to any API response or log.
+ */
+async function resolveCentralCredential(
+  provider: AIProvider,
+  db: DbClient = prisma,
+  env: Record<string, string | undefined> = process.env
+): Promise<{ apiKey: string; source: CredentialSource; maskedIndicator: string | null }> {
+  // 1. Encrypted Super Admin DB override if configured and decryptable
+  const storedCiphertext = await readPlatformSetting(getCredentialSettingKey(provider), db);
+  if (storedCiphertext) {
+    const decrypted = decryptAICredential(storedCiphertext, env);
+    if (decrypted) {
+      return {
+        apiKey: decrypted,
+        source: "encrypted_db",
+        maskedIndicator: maskAICredential(decrypted),
+      };
+    }
+  }
+
+  // 2. Server-side environment variable secret
+  const envKey = (
+    provider === "openai" ? env.OPENAI_API_KEY || "" : env.GEMINI_API_KEY || ""
+  ).trim();
+  if (envKey) {
+    return {
+      apiKey: envKey,
+      source: "environment",
+      maskedIndicator: maskAICredential(envKey),
+    };
+  }
+
+  return {
+    apiKey: "",
+    source: "none",
+    maskedIndicator: null,
+  };
+}
+
+/**
+ * Stores or replaces the central provider credential encrypted at rest (AES-256-GCM).
+ * Fails closed if no server-side encryption key (`AI_CREDENTIALS_ENCRYPTION_KEY` or `ENCRYPTION_KEY`) exists.
+ * Returns ONLY non-secret status metadata.
+ */
+export async function setCentralAICredential(
+  provider: AIProvider,
+  rawApiKey: string,
+  updatedBy: string,
+  db: DbClient = prisma,
+  env: Record<string, string | undefined> = process.env
+): Promise<CredentialStatusSummary> {
+  const cleaned = String(rawApiKey || "").trim();
+  if (cleaned.length < 10 || cleaned.length > 512) {
+    throw new Error("API credential length is invalid.");
+  }
+  if (!hasAICredentialEncryptionKey(env)) {
+    throw new Error(
+      "Cannot store encrypted credential: server encryption key (AI_CREDENTIALS_ENCRYPTION_KEY or ENCRYPTION_KEY) is not configured."
+    );
+  }
+
+  const ciphertext = encryptAICredential(cleaned, env);
+  await upsertPlatformSetting(getCredentialSettingKey(provider), ciphertext, updatedBy, db);
+
+  return {
+    configured: true,
+    source: "encrypted_db",
+    maskedIndicator: maskAICredential(cleaned),
+  };
+}
+
+/**
+ * Removes a stored encrypted DB credential for a provider (reverting to server environment secret if present).
+ */
+export async function clearCentralAICredential(
+  provider: AIProvider,
+  db: DbClient = prisma,
+  env: Record<string, string | undefined> = process.env
+): Promise<CredentialStatusSummary> {
+  if (db?.platformSetting?.deleteMany) {
+    await db.platformSetting.deleteMany({
+      where: { key: getCredentialSettingKey(provider) },
+    });
+  } else if (db?.platformSetting?.delete) {
+    await db.platformSetting
+      .delete({ where: { key: getCredentialSettingKey(provider) } })
+      .catch(() => {});
+  }
+  const resolved = await resolveCentralCredential(provider, db, env);
+  return {
+    configured: resolved.apiKey.length > 0,
+    source: resolved.source,
+    maskedIndicator: resolved.maskedIndicator,
+  };
+}
+
+/**
+ * Super Admin-only central AI configuration & masked credential status.
+ * NEVER returns raw credentials or encrypted ciphertexts.
+ */
+export async function getCentralAIAdminStatus(
+  db: DbClient = prisma,
+  env: Record<string, string | undefined> = process.env
+): Promise<CentralAIAdminStatus> {
+  const [globalEnabled, central, geminiCred, openaiCred] = await Promise.all([
+    isGlobalAIEnabled(db, env),
+    getCentralAIConfig(db, env),
+    resolveCentralCredential("gemini", db, env),
+    resolveCentralCredential("openai", db, env),
+  ]);
+
+  return {
+    globalEnabled,
+    provider: central.provider,
+    model: central.model,
+    modelValid: central.modelValid,
+    modelValidationError: central.modelValidationError,
+    globalMonthlySpendLimitUsd: central.globalMonthlySpendLimitUsd,
+    globalRateLimitPerMin: central.globalRateLimitPerMin,
+    encryptionKeyConfigured: hasAICredentialEncryptionKey(env),
+    credentials: {
+      gemini: {
+        configured: geminiCred.apiKey.length > 0,
+        source: geminiCred.source,
+        maskedIndicator: geminiCred.maskedIndicator,
+      },
+      openai: {
+        configured: openaiCred.apiKey.length > 0,
+        source: openaiCred.source,
+        maskedIndicator: openaiCred.maskedIndicator,
+      },
+    },
+    supportedModels: AI_MODEL_CATALOG,
+  };
+}
+
+/**
+ * Boolean-only customer availability check.
+ * Reveals whether platform AI is currently available to serve requests —
+ * NEVER exposes provider names, model IDs, or credential configuration details.
+ */
+export async function isCentralAIServiceAvailable(
+  db: DbClient = prisma,
+  env: Record<string, string | undefined> = process.env
+): Promise<boolean> {
+  const globalEnabled = await isGlobalAIEnabled(db, env);
+  if (!globalEnabled) return false;
+  const central = await getCentralAIConfig(db, env);
+  if (!central.modelValid) return false;
+  const cred = await resolveCentralCredential(central.provider, db, env);
+  return cred.apiKey.length > 0;
+}
+
+export function getDefaultAIConfig(organizationId: string): NormalizedAIConfig {
   return {
     organizationId,
     enabled: false,
-    provider: status.defaultProvider,
-    model: status.defaultModel,
     monthlyTokenLimit: 500_000,
     monthlyRequestLimit: 2_000,
     chatbotEnabled: false,
@@ -324,62 +855,17 @@ export function getDefaultAIConfig(
   };
 }
 
-export async function isGlobalAIEnabled(
-  db: DbClient = prisma,
-  env: Record<string, string | undefined> = process.env
-): Promise<boolean> {
-  if ((env.AI_ENABLED || "true").trim().toLowerCase() === "false") {
-    return false;
-  }
-  if (!db?.platformSetting?.findUnique) return true;
-  try {
-    const setting = await db.platformSetting.findUnique({
-      where: { key: AI_GLOBAL_ENABLED_SETTING_KEY },
-      select: { value: true },
-    });
-    if (!setting) return true;
-    return String(setting.value).trim().toLowerCase() !== "false";
-  } catch (err) {
-    if (isMissingTableOrColumnError(err)) return true;
-    return true;
-  }
-}
-
-export async function setGlobalAIEnabled(
-  enabled: boolean,
-  updatedBy: string,
-  db: DbClient = prisma
-): Promise<boolean> {
-  if (!db?.platformSetting?.upsert) return enabled;
-  await db.platformSetting.upsert({
-    where: { key: AI_GLOBAL_ENABLED_SETTING_KEY },
-    create: {
-      key: AI_GLOBAL_ENABLED_SETTING_KEY,
-      value: enabled ? "true" : "false",
-      updatedBy,
-    },
-    update: {
-      value: enabled ? "true" : "false",
-      updatedBy,
-    },
-    select: { key: true, value: true },
-  });
-  return enabled;
-}
-
 export async function getOrganizationAIConfig(
   organizationId: string,
-  db: DbClient = prisma,
-  env: Record<string, string | undefined> = process.env
+  db: DbClient = prisma
 ): Promise<NormalizedAIConfig> {
-  const defaults = getDefaultAIConfig(organizationId, env);
+  const defaults = getDefaultAIConfig(organizationId);
   if (!db?.aIConfiguration?.findUnique) return defaults;
   try {
     const row = await db.aIConfiguration.findUnique({
       where: { organizationId },
     });
     if (!row) return defaults;
-    const provider = normalizeAIProvider(row.provider, defaults.provider);
     const tone =
       row.tone === "professional" ||
       row.tone === "friendly" ||
@@ -397,8 +883,6 @@ export async function getOrganizationAIConfig(
     return {
       organizationId,
       enabled: Boolean(row.enabled),
-      provider,
-      model: normalizeAIModel(provider, row.model),
       monthlyTokenLimit: Number(row.monthlyTokenLimit ?? defaults.monthlyTokenLimit),
       monthlyRequestLimit: Number(row.monthlyRequestLimit ?? defaults.monthlyRequestLimit),
       chatbotEnabled: Boolean(row.chatbotEnabled),
@@ -485,27 +969,136 @@ export async function getMonthlyOrganizationAIUsage(
   }
 }
 
-function checkAndRecordRateLimit(
-  organizationId: string,
-  nowMs: number,
-  maxPerMinute: number
-): boolean {
-  const cutoff = nowMs - 60_000;
-  const recent = (orgRateWindows.get(organizationId) || []).filter((ts) => ts > cutoff);
-  if (recent.length >= maxPerMinute) {
-    orgRateWindows.set(organizationId, recent);
-    return false;
+export async function getGlobalMonthlyAISpendUsd(
+  db: DbClient = prisma,
+  now: Date = new Date()
+): Promise<number> {
+  if (!db?.aIUsage?.aggregate && !db?.aIUsage?.findMany) {
+    return 0;
   }
-  recent.push(nowMs);
-  orgRateWindows.set(organizationId, recent);
-  return true;
+  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  try {
+    if (typeof db.aIUsage.aggregate === "function") {
+      const agg = await db.aIUsage.aggregate({
+        where: {
+          status: "success",
+          createdAt: { gte: monthStart },
+        },
+        _sum: {
+          estimatedCostUsd: true,
+        },
+      });
+      return Number(Number(agg?._sum?.estimatedCostUsd ?? 0).toFixed(6));
+    }
+
+    const rows = await db.aIUsage.findMany({
+      where: {
+        status: "success",
+        createdAt: { gte: monthStart },
+      },
+      select: { estimatedCostUsd: true },
+    });
+    let total = 0;
+    for (const r of rows) {
+      total += Number(r.estimatedCostUsd ?? 0);
+    }
+    return Number(total.toFixed(6));
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Serverless-safe DB-backed + in-memory sliding-window rate limiter.
+ * Counts recent persisted AIUsage rows in the last 60s across serverless instances
+ * AND enforces an in-memory burst guard within the active instance.
+ */
+async function checkServerlessRateLimits(params: {
+  organizationId: string;
+  db: DbClient;
+  now: Date;
+  orgMaxPerMin: number;
+  globalMaxPerMin: number;
+}): Promise<{ allowed: boolean; scope?: "org" | "global" }> {
+  const nowMs = params.now.getTime();
+  const oneMinAgo = new Date(nowMs - 60_000);
+
+  // 1. DB-backed counts (works across serverless cold starts and multiple lambdas)
+  let dbOrgCount = 0;
+  let dbGlobalCount = 0;
+  try {
+    if (typeof params.db?.aIUsage?.count === "function") {
+      [dbOrgCount, dbGlobalCount] = await Promise.all([
+        params.db.aIUsage.count({
+          where: {
+            organizationId: params.organizationId,
+            createdAt: { gte: oneMinAgo },
+          },
+        }),
+        params.db.aIUsage.count({
+          where: {
+            createdAt: { gte: oneMinAgo },
+          },
+        }),
+      ]);
+    } else if (typeof params.db?.aIUsage?.findMany === "function") {
+      const [orgRows, globalRows] = await Promise.all([
+        params.db.aIUsage.findMany({
+          where: {
+            organizationId: params.organizationId,
+            createdAt: { gte: oneMinAgo },
+          },
+          select: { createdAt: true },
+        }),
+        params.db.aIUsage.findMany({
+          where: {
+            createdAt: { gte: oneMinAgo },
+          },
+          select: { createdAt: true },
+        }),
+      ]);
+      dbOrgCount = orgRows.filter(
+        (r: { createdAt?: Date | string }) =>
+          !r.createdAt || new Date(r.createdAt).getTime() >= oneMinAgo.getTime()
+      ).length;
+      dbGlobalCount = globalRows.filter(
+        (r: { createdAt?: Date | string }) =>
+          !r.createdAt || new Date(r.createdAt).getTime() >= oneMinAgo.getTime()
+      ).length;
+    }
+  } catch {
+    // Fall back to in-memory window if DB count fails
+  }
+
+  // 2. In-memory burst windows
+  const cutoff = nowMs - 60_000;
+  const recentOrg = (orgRateWindows.get(params.organizationId) || []).filter((ts) => ts > cutoff);
+  while (globalRateWindow.length > 0 && globalRateWindow[0] <= cutoff) {
+    globalRateWindow.shift();
+  }
+
+  const effectiveGlobalCount = Math.max(dbGlobalCount, globalRateWindow.length);
+  if (effectiveGlobalCount >= params.globalMaxPerMin) {
+    return { allowed: false, scope: "global" };
+  }
+
+  const effectiveOrgCount = Math.max(dbOrgCount, recentOrg.length);
+  if (effectiveOrgCount >= params.orgMaxPerMin) {
+    orgRateWindows.set(params.organizationId, recentOrg);
+    return { allowed: false, scope: "org" };
+  }
+
+  recentOrg.push(nowMs);
+  orgRateWindows.set(params.organizationId, recentOrg);
+  globalRateWindow.push(nowMs);
+  return { allowed: true };
 }
 
 function classifyProviderError(err: unknown): AIProviderError {
   if (err instanceof AIProviderError) return err;
   const anyErr = err as { status?: number; statusCode?: number; code?: string; message?: string } | null;
   const status = Number(anyErr?.status ?? anyErr?.statusCode ?? 0) || undefined;
-  const rawMessage = typeof anyErr?.message === "string" ? anyErr.message : "AI provider request failed.";
+  const rawMessage = typeof anyErr?.message === "string" ? anyErr.message : "";
   const lower = rawMessage.toLowerCase();
 
   if (
@@ -514,7 +1107,7 @@ function classifyProviderError(err: unknown): AIProviderError {
     lower.includes("aborted") ||
     anyErr?.code === "ETIMEDOUT"
   ) {
-    return new AIProviderError("AI provider request timed out.", "timeout", true, 504);
+    return new AIProviderError("AI request timed out.", "timeout", true, 504);
   }
 
   if (
@@ -524,19 +1117,39 @@ function classifyProviderError(err: unknown): AIProviderError {
     lower.includes("invalid api key") ||
     lower.includes("incorrect api key") ||
     lower.includes("authentication") ||
-    lower.includes("unauthorized")
+    lower.includes("unauthorized") ||
+    lower.includes("permission_denied")
   ) {
     return new AIProviderError(
-      "AI provider rejected the configured API key. Please verify server environment credentials.",
+      "Central AI credential was rejected by the upstream service.",
       "invalid_api_key",
       false,
       status || 401
     );
   }
 
-  if (status === 429 || lower.includes("rate limit") || lower.includes("quota exceeded")) {
+  if (
+    status === 404 ||
+    lower.includes("not_found") ||
+    lower.includes("model not found") ||
+    lower.includes("does not exist")
+  ) {
     return new AIProviderError(
-      "AI provider rate limit reached. Please retry shortly.",
+      "Configured central AI model was rejected as invalid or unsupported.",
+      "invalid_configuration",
+      false,
+      404
+    );
+  }
+
+  if (
+    status === 429 ||
+    lower.includes("rate limit") ||
+    lower.includes("quota exceeded") ||
+    lower.includes("resource_exhausted")
+  ) {
+    return new AIProviderError(
+      "Upstream AI rate limit reached. Please retry shortly.",
       "rate_limited",
       true,
       429
@@ -551,7 +1164,7 @@ function classifyProviderError(err: unknown): AIProviderError {
     lower.includes("temporarily unavailable")
   ) {
     return new AIProviderError(
-      "AI provider is temporarily unavailable.",
+      "AI service is temporarily unavailable.",
       "provider_error",
       true,
       status || 503
@@ -559,7 +1172,7 @@ function classifyProviderError(err: unknown): AIProviderError {
   }
 
   return new AIProviderError(
-    "AI provider could not complete this request.",
+    "AI service could not complete this request.",
     "provider_error",
     false,
     status || 500
@@ -570,7 +1183,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new AIProviderError("AI provider request timed out.", "timeout", true, 504));
+      reject(new AIProviderError("AI request timed out.", "timeout", true, 504));
     }, timeoutMs);
   });
   try {
@@ -597,7 +1210,7 @@ export const defaultGeminiAdapter: AIProviderAdapter = async (req) => {
     },
   ];
 
-  // Follow @google/genai rules: do not pass temperature/topP/topK/thinkingBudget to gemini-4-hydrogen
+  // Follow @google/genai rules: do not pass temperature/topP/topK/thinkingBudget to Gemini 4 models
   const config: Record<string, unknown> = {
     systemInstruction: req.systemPrompt,
     maxOutputTokens: req.maxOutputTokens,
@@ -708,18 +1321,101 @@ async function persistAIUsageRow(
     return true;
   } catch (err) {
     if (!isMissingTableOrColumnError(err)) {
-      console.error("[AIEngine] Failed to persist AI usage metadata (non-sensitive):", (err as Error)?.name || "Error");
+      console.error(
+        "[AIEngine] Failed to persist AI usage metadata:",
+        (err as Error)?.name || "Error"
+      );
     }
     return false;
   }
 }
 
 /**
- * Shared provider-independent AI completion engine.
- * Enforces server-side credentials, global + org toggles, input size limits,
- * sliding-window rate limits, concurrency caps, monthly token/request quotas,
- * bounded retries with exponential backoff, timeouts, and honest usage accounting.
- * NEVER logs customer message contents, prompts, or API keys.
+ * Super Admin-only minimal connection validation.
+ * Makes a tiny test call using the centrally configured provider, model, and credential.
+ * Returns ONLY success/failure, latencyMs, and a safe error category — NEVER exposes credentials or raw errors.
+ */
+export async function testCentralAIConnection(
+  deps: AIEngineDeps = {}
+): Promise<{
+  success: boolean;
+  latencyMs: number;
+  errorCategory?: AIErrorCode;
+  message: string;
+}> {
+  const db = deps.db || prisma;
+  const env = deps.env || process.env;
+  const timeoutMs = deps.timeoutMs ?? 15_000;
+  const startMs = Date.now();
+
+  const central = await getCentralAIConfig(db, env);
+  if (!central.modelValid) {
+    return {
+      success: false,
+      latencyMs: Math.max(0, Date.now() - startMs),
+      errorCategory: "invalid_configuration",
+      message: central.modelValidationError || "Central model configuration is invalid.",
+    };
+  }
+
+  const cred = await resolveCentralCredential(central.provider, db, env);
+  if (!cred.apiKey) {
+    return {
+      success: false,
+      latencyMs: Math.max(0, Date.now() - startMs),
+      errorCategory: "missing_api_key",
+      message: "No server credential is configured for the active central AI provider.",
+    };
+  }
+
+  const adapter: AIProviderAdapter =
+    deps.adapters?.[central.provider] ||
+    (central.provider === "openai" ? defaultOpenAIAdapter : defaultGeminiAdapter);
+
+  try {
+    const res = await adapter({
+      provider: central.provider,
+      model: central.model,
+      apiKey: cred.apiKey,
+      systemPrompt: "You are a connectivity probe. Reply with exactly: OK",
+      userPrompt: "Ping",
+      history: [],
+      jsonMode: false,
+      maxOutputTokens: 16,
+      timeoutMs,
+    });
+    const latencyMs = Math.max(0, Date.now() - startMs);
+    if (!res.text) {
+      return {
+        success: false,
+        latencyMs,
+        errorCategory: "provider_error",
+        message: "Upstream service returned an empty test response.",
+      };
+    }
+    return {
+      success: true,
+      latencyMs,
+      message: "Central AI credential and model verified successfully.",
+    };
+  } catch (err) {
+    const classified = classifyProviderError(err);
+    return {
+      success: false,
+      latencyMs: Math.max(0, Date.now() - startMs),
+      errorCategory: classified.code,
+      message: classified.message,
+    };
+  }
+}
+
+/**
+ * Shared centrally managed AI completion engine.
+ * - Uses ONLY Wafilow's centrally configured provider, validated model, and server-side credential.
+ * - Fails closed when global AI is OFF (default), org AI is OFF, config is invalid, or credentials are missing.
+ * - Enforces per-org token/request quotas, global monthly spend limit, serverless DB-backed rate limits, and concurrency caps.
+ * - Records successful and failed usage rows without leaking prompts or secrets into logs.
+ * - Returns customer-safe results with NO provider name, model ID, or credential details.
  */
 export async function generateAICompletion(
   req: AIGenerateRequest,
@@ -727,22 +1423,16 @@ export async function generateAICompletion(
 ): Promise<AIGenerateResult> {
   const db = deps.db || prisma;
   const env = deps.env || process.env;
-  const now = deps.now || (() => new Date());
+  const nowFn = deps.now || (() => new Date());
   const sleep = deps.sleep || ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const timeoutMs = deps.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS;
   const maxRetries = deps.maxRetries ?? DEFAULT_AI_MAX_RETRIES;
   const rateLimitPerMinute = deps.rateLimitPerMinute ?? DEFAULT_AI_RATE_LIMIT_PER_MIN;
   const maxConcurrency = deps.maxConcurrency ?? DEFAULT_AI_MAX_CONCURRENCY;
 
-  const orgConfig = await getOrganizationAIConfig(req.organizationId, db, env);
-  const provider = normalizeAIProvider(req.providerOverride || orgConfig.provider);
-  const model = normalizeAIModel(provider, req.modelOverride || orgConfig.model);
-
-  const failPreFlight = (errorCode: AIErrorCode, error: string): AIGenerateResult => ({
+  const failPreFlight = (errorCode: AIErrorCode): AIGenerateResult => ({
     success: false,
     text: "",
-    provider,
-    model,
     promptTokens: 0,
     completionTokens: 0,
     totalTokens: 0,
@@ -750,17 +1440,19 @@ export async function generateAICompletion(
     latencyMs: 0,
     attempts: 0,
     errorCode,
-    error,
-    usageRecorded: false, // Pre-flight rejections NEVER record provider token usage
+    error: toCustomerSafeErrorMessage(errorCode),
+    usageRecorded: false,
   });
 
-  // 1. Global & Org AI enablement check
+  // 1. Global kill switch & organization enablement check (fail closed)
   const globalEnabled = await isGlobalAIEnabled(db, env);
   if (!globalEnabled) {
-    return failPreFlight("ai_disabled", "AI features are currently disabled at the platform level.");
+    return failPreFlight("ai_disabled");
   }
+
+  const orgConfig = await getOrganizationAIConfig(req.organizationId, db);
   if (!req.bypassOrgEnabledCheck && !orgConfig.enabled) {
-    return failPreFlight("ai_disabled", "AI is not enabled for this organization. Enable it in AI Settings.");
+    return failPreFlight("ai_disabled");
   }
 
   // 2. Input size limit protection
@@ -770,60 +1462,66 @@ export async function generateAICompletion(
     (req.userPrompt || "").length +
     history.reduce((sum, m) => sum + (m.content || "").length, 0);
   if (totalInputChars > MAX_AI_INPUT_CHARS) {
-    return failPreFlight(
-      "input_too_large",
-      `AI request exceeds the maximum allowed size of ${MAX_AI_INPUT_CHARS} characters.`
-    );
+    return failPreFlight("input_too_large");
   }
 
-  // 3. Server-side API key presence check (NEVER returned or logged)
-  const apiKey = (
-    provider === "openai" ? env.OPENAI_API_KEY || "" : env.GEMINI_API_KEY || ""
-  ).trim();
-  if (!apiKey) {
-    const envVarName = provider === "openai" ? "OPENAI_API_KEY" : "GEMINI_API_KEY";
-    return failPreFlight(
-      "missing_api_key",
-      `AI provider "${provider}" is not configured on the server (${envVarName} is missing).`
-    );
+  // 3. Central provider & validated model resolution (strictly server-side)
+  const central = await getCentralAIConfig(db, env);
+  if (!central.modelValid) {
+    return failPreFlight("invalid_configuration");
+  }
+  const provider = central.provider;
+  const model = central.model;
+
+  // 4. Central server-side credential resolution (encrypted DB or env secret)
+  const cred = await resolveCentralCredential(provider, db, env);
+  if (!cred.apiKey) {
+    return failPreFlight("missing_api_key");
   }
 
-  // 4. Organization monthly usage & token quota enforcement
-  const monthlyUsage = await getMonthlyOrganizationAIUsage(req.organizationId, db, now());
+  const currentTime = nowFn();
+
+  // 5. Global monthly spend limit enforcement
+  const globalSpendCap = deps.globalMonthlySpendLimitUsd ?? central.globalMonthlySpendLimitUsd;
+  if (globalSpendCap > 0) {
+    const globalSpendUsd = await getGlobalMonthlyAISpendUsd(db, currentTime);
+    if (globalSpendUsd >= globalSpendCap) {
+      return failPreFlight("global_limit_exceeded");
+    }
+  }
+
+  // 6. Organization monthly request & token quota enforcement
+  const monthlyUsage = await getMonthlyOrganizationAIUsage(req.organizationId, db, currentTime);
   if (
     orgConfig.monthlyRequestLimit > 0 &&
     monthlyUsage.requestCount >= orgConfig.monthlyRequestLimit
   ) {
-    return failPreFlight(
-      "limit_exceeded",
-      `Monthly AI request limit (${orgConfig.monthlyRequestLimit}) has been reached for this organization.`
-    );
+    return failPreFlight("limit_exceeded");
   }
   if (
     orgConfig.monthlyTokenLimit > 0 &&
     monthlyUsage.totalTokens >= orgConfig.monthlyTokenLimit
   ) {
-    return failPreFlight(
-      "limit_exceeded",
-      `Monthly AI token limit (${orgConfig.monthlyTokenLimit.toLocaleString()}) has been reached for this organization.`
-    );
+    return failPreFlight("limit_exceeded");
   }
 
-  // 5. Per-organization sliding-window rate limit
-  if (!checkAndRecordRateLimit(req.organizationId, now().getTime(), rateLimitPerMinute)) {
-    return failPreFlight(
-      "rate_limited",
-      "AI request rate limit exceeded for this organization. Please wait a moment and try again."
-    );
+  // 7. Serverless-safe DB-backed + in-memory rate limits (global + per-org)
+  const globalRateCap = deps.globalRateLimitPerMinute ?? central.globalRateLimitPerMin;
+  const rateCheck = await checkServerlessRateLimits({
+    organizationId: req.organizationId,
+    db,
+    now: currentTime,
+    orgMaxPerMin: rateLimitPerMinute,
+    globalMaxPerMin: globalRateCap,
+  });
+  if (!rateCheck.allowed) {
+    return failPreFlight("rate_limited");
   }
 
-  // 6. Per-organization concurrency guard
+  // 8. Per-organization concurrency guard
   const currentActive = orgActiveConcurrency.get(req.organizationId) || 0;
   if (currentActive >= maxConcurrency) {
-    return failPreFlight(
-      "concurrency_limited",
-      "Too many concurrent AI requests for this organization. Please retry shortly."
-    );
+    return failPreFlight("concurrency_limited");
   }
   orgActiveConcurrency.set(req.organizationId, currentActive + 1);
 
@@ -834,7 +1532,7 @@ export async function generateAICompletion(
   const startMs = Date.now();
   let attempts = 0;
   let lastClassified: AIProviderError = new AIProviderError(
-    "AI provider request failed.",
+    "AI service could not complete this request.",
     "provider_error",
     false
   );
@@ -846,7 +1544,7 @@ export async function generateAICompletion(
         const result = await adapter({
           provider,
           model,
-          apiKey,
+          apiKey: cred.apiKey,
           systemPrompt: `${req.systemPrompt}\n\n${ANTI_INJECTION_SYSTEM_DIRECTIVE}`,
           userPrompt: req.userPrompt,
           history,
@@ -878,8 +1576,6 @@ export async function generateAICompletion(
         return {
           success: true,
           text: result.text,
-          provider,
-          model,
           promptTokens,
           completionTokens,
           totalTokens,
@@ -918,8 +1614,6 @@ export async function generateAICompletion(
     return {
       success: false,
       text: "",
-      provider,
-      model,
       promptTokens: 0,
       completionTokens: 0,
       totalTokens: 0,
@@ -927,7 +1621,7 @@ export async function generateAICompletion(
       latencyMs,
       attempts,
       errorCode: lastClassified.code,
-      error: lastClassified.message,
+      error: toCustomerSafeErrorMessage(lastClassified.code),
       usageRecorded,
     };
   } finally {
@@ -937,7 +1631,11 @@ export async function generateAICompletion(
   }
 }
 
-export async function getOrganizationAIUsageReport(
+/**
+ * Customer-safe usage report.
+ * Strictly strips provider names, model IDs, and internal credential error codes.
+ */
+export async function getCustomerAIUsageReport(
   organizationId: string,
   db: DbClient = prisma,
   limit = 50
@@ -950,12 +1648,7 @@ export async function getOrganizationAIUsageReport(
         where: { organizationId, createdAt: { gte: monthStart } },
         select: {
           feature: true,
-          provider: true,
-          model: true,
-          promptTokens: true,
-          completionTokens: true,
           totalTokens: true,
-          estimatedCostUsd: true,
           status: true,
         },
       }),
@@ -966,15 +1659,9 @@ export async function getOrganizationAIUsageReport(
         select: {
           id: true,
           feature: true,
-          provider: true,
-          model: true,
-          promptTokens: true,
-          completionTokens: true,
           totalTokens: true,
-          estimatedCostUsd: true,
           latencyMs: true,
           status: true,
-          errorCode: true,
           createdAt: true,
         },
       }),
@@ -984,21 +1671,18 @@ export async function getOrganizationAIUsageReport(
     let successfulRequests = 0;
     let failedRequests = 0;
     let totalTokens = 0;
-    let estimatedCostUsd = 0;
-    const byFeature: Record<string, { requests: number; tokens: number; costUsd: number }> = {};
+    const byFeature: Record<string, { requests: number; tokens: number }> = {};
 
     for (const r of monthRows) {
       totalRequests += 1;
       if (r.status === "success") successfulRequests += 1;
       else failedRequests += 1;
       totalTokens += Number(r.totalTokens ?? 0);
-      estimatedCostUsd += Number(r.estimatedCostUsd ?? 0);
 
       const feat = String(r.feature || "other");
-      if (!byFeature[feat]) byFeature[feat] = { requests: 0, tokens: 0, costUsd: 0 };
+      if (!byFeature[feat]) byFeature[feat] = { requests: 0, tokens: 0 };
       byFeature[feat].requests += 1;
       byFeature[feat].tokens += Number(r.totalTokens ?? 0);
-      byFeature[feat].costUsd = Number((byFeature[feat].costUsd + Number(r.estimatedCostUsd ?? 0)).toFixed(6));
     }
 
     return {
@@ -1009,22 +1693,17 @@ export async function getOrganizationAIUsageReport(
         successfulRequests,
         failedRequests,
         totalTokens,
-        estimatedCostUsd: Number(estimatedCostUsd.toFixed(6)),
       },
       byFeature,
       recentHistory: recentRows.map((r: Record<string, unknown>) => ({
         id: String(r.id),
         feature: String(r.feature),
-        provider: String(r.provider),
-        model: String(r.model),
-        promptTokens: Number(r.promptTokens ?? 0),
-        completionTokens: Number(r.completionTokens ?? 0),
         totalTokens: Number(r.totalTokens ?? 0),
-        estimatedCostUsd: Number(r.estimatedCostUsd ?? 0),
         latencyMs: Number(r.latencyMs ?? 0),
         status: String(r.status),
-        errorCode: (r.errorCode as string | null) ?? null,
-        createdAt: r.createdAt ? new Date(r.createdAt as string | Date).toISOString() : new Date().toISOString(),
+        createdAt: r.createdAt
+          ? new Date(r.createdAt as string | Date).toISOString()
+          : new Date().toISOString(),
       })),
     };
   } catch (err) {
@@ -1037,7 +1716,6 @@ export async function getOrganizationAIUsageReport(
           successfulRequests: 0,
           failedRequests: 0,
           totalTokens: 0,
-          estimatedCostUsd: 0,
         },
         byFeature: {},
         recentHistory: [],
