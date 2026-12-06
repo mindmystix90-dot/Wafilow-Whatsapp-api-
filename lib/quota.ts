@@ -235,6 +235,10 @@ export async function checkAndReserveQuota(
     };
   }
 
+  // Active trials have one fixed lifetime quota, independent of calendar-month resets.
+  // Paid-plan limits continue to use the monthly billing window below.
+  let activeTrialStartedAt: Date | null = null;
+
   // Server-side trial / subscription expiration enforcement (never deletes customer data)
   if (db?.tenantBilling?.findUnique) {
     try {
@@ -251,6 +255,9 @@ export async function checkAndReserveQuota(
       });
       if (billing) {
         const trialState = calculateTrialState(billing, new Date());
+        if (trialState.isTrialing && billing.trialStartedAt) {
+          activeTrialStartedAt = new Date(billing.trialStartedAt);
+        }
         const subExpired =
           typeof billing.subscriptionStatus === "string" &&
           billing.subscriptionStatus.toLowerCase() === "expired";
@@ -296,19 +303,22 @@ export async function checkAndReserveQuota(
   }
 
   const planTier = org.planTier || "starter";
-  const limit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
+  const isActiveTrial = activeTrialStartedAt !== null;
+  const limit = isActiveTrial ? 1000 : (org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000));
 
   // Synchronously claim a tentative reservation slot before async DB operations
   const reservation = acquireQuotaReservation(organizationId, count);
 
-  const monthStart = getMonthStart();
+  const usageStart = activeTrialStartedAt || getMonthStart();
   let dbUsed = 0;
   try {
     dbUsed = await db.message.count({
       where: {
         organizationId,
         direction: "outbound",
-        timestamp: { gte: monthStart },
+        // Only count messages accepted by WhatsApp; failed sends do not consume quota.
+        status: { in: ["sent", "delivered", "read"] },
+        timestamp: { gte: usageStart },
       },
     });
   } catch (err) {
@@ -332,7 +342,7 @@ export async function checkAndReserveQuota(
     return {
       allowed: false,
       reason: "QUOTA_EXCEEDED",
-      error: `Monthly message quota of ${limit.toLocaleString()} messages exceeded (${dbUsed.toLocaleString()} sent, ${inFlight} in-flight). Please upgrade your subscription plan or request a quota override from an administrator.`,
+      error: `${isActiveTrial ? "Free-trial lifetime" : "Monthly"} message quota of ${limit.toLocaleString()} messages exceeded (${dbUsed.toLocaleString()} successful, ${inFlight} in-flight). Please upgrade your subscription plan or request a quota override from an administrator.`,
       limit,
       used: effectiveUsed,
       remaining: 0,
