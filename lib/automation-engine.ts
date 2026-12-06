@@ -3,79 +3,45 @@ import { prisma } from "@/lib/prisma";
 import {
   calculateCustomerWindow,
   sendWhatsAppMessage,
+  uploadMediaToWhatsApp,
   SendWhatsAppResult,
   WhatsAppEnvironment,
 } from "@/lib/whatsapp";
+import { readPrivateMediaObject } from "@/lib/media-storage";
 import { isMissingTableOrColumnError } from "@/lib/db-errors";
+import {
+  AutomationTriggerType,
+  AutomationStatus,
+  ConditionOperator,
+  AutomationConditionRule,
+  AutomationConditionGroup,
+  AutomationAction,
+  AutomationTriggerConfig,
+  WorkflowGraph,
+  WorkflowGraphNode,
+  WorkflowGraphEdge,
+  MAX_GRAPH_EXECUTION_STEPS,
+  isWithinBusinessHours,
+  validateWorkflowGraph,
+  buildGraphFromLinearAutomation,
+} from "@/lib/automation-graph";
+
+export type {
+  AutomationTriggerType,
+  AutomationStatus,
+  ConditionOperator,
+  AutomationConditionRule,
+  AutomationConditionGroup,
+  AutomationAction,
+  AutomationTriggerConfig,
+  WorkflowGraph,
+  WorkflowGraphNode,
+  WorkflowGraphEdge,
+};
+export { validateWorkflowGraph, buildGraphFromLinearAutomation, isWithinBusinessHours };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DbClient = any;
-
-export type AutomationTriggerType =
-  | "incoming_message"
-  | "keyword"
-  | "new_contact"
-  | "conversation_assigned";
-
-export type AutomationStatus = "active" | "paused" | "draft";
-
-export type ConditionOperator =
-  | "equals"
-  | "not_equals"
-  | "contains"
-  | "not_contains"
-  | "starts_with"
-  | "has_tag"
-  | "missing_tag";
-
-export interface AutomationConditionRule {
-  field:
-    | "message.content"
-    | "message.type"
-    | "contact.name"
-    | "contact.phoneNumber"
-    | "contact.status"
-    | "contact.tags"
-    | "conversation.status"
-    | "conversation.assignedUserId";
-  operator: ConditionOperator;
-  value: string;
-}
-
-export interface AutomationConditionGroup {
-  combinator: "all" | "any";
-  rules: AutomationConditionRule[];
-}
-
-export type AutomationAction =
-  | {
-      type: "send_whatsapp_text";
-      message: string;
-    }
-  | {
-      type: "assign_conversation";
-      assignedUserId: string | null;
-    }
-  | {
-      type: "add_contact_tag";
-      tag: string;
-    }
-  | {
-      type: "remove_contact_tag";
-      tag: string;
-    }
-  | {
-      type: "update_contact_field";
-      field: "name" | "status";
-      value: string;
-    };
-
-export interface AutomationTriggerConfig {
-  keywords?: string[];
-  matchMode?: "contains" | "exact" | "starts_with";
-  caseSensitive?: boolean;
-  assignedUserId?: string | null;
-}
 
 export interface AutomationActionSpec {
   thenActions: AutomationAction[];
@@ -93,6 +59,9 @@ export interface NormalizedAutomation {
   conditions: AutomationConditionGroup;
   actions: AutomationAction[];
   elseActions: AutomationAction[];
+  workflowGraph?: WorkflowGraph | null;
+  version?: number;
+  timezone?: string;
   maxRetries: number;
   runCount: number;
   lastRunAt: string | null;
@@ -169,6 +138,7 @@ const VALID_CONDITION_FIELDS = new Set<AutomationConditionRule["field"]>([
   "contact.tags",
   "conversation.status",
   "conversation.assignedUserId",
+  "time.business_hours",
 ]);
 
 const VALID_OPERATORS = new Set<ConditionOperator>([
@@ -179,6 +149,8 @@ const VALID_OPERATORS = new Set<ConditionOperator>([
   "starts_with",
   "has_tag",
   "missing_tag",
+  "in_business_hours",
+  "outside_business_hours",
 ]);
 
 const PERMITTED_CONTACT_UPDATE_FIELDS = new Set(["name", "status"]);
@@ -233,6 +205,40 @@ export function validateAutomationAction(action: unknown): AutomationAction {
       }
       return { type: "send_whatsapp_text", message: msg };
     }
+    case "send_whatsapp_template": {
+      const templateName = typeof a.templateName === "string" ? a.templateName.trim().slice(0, 128) : "";
+      if (!templateName) {
+        throw new Error("WhatsApp template name is required.");
+      }
+      const languageCode =
+        typeof a.languageCode === "string" && a.languageCode.trim()
+          ? a.languageCode.trim().slice(0, 16)
+          : "en_US";
+      return { type: "send_whatsapp_template", templateName, languageCode };
+    }
+    case "send_image": {
+      const mediaAssetId = typeof a.mediaAssetId === "string" ? a.mediaAssetId.trim() : "";
+      if (!mediaAssetId) throw new Error("Media Library image selection is required.");
+      const caption = typeof a.caption === "string" ? a.caption.trim().slice(0, 1024) : undefined;
+      return { type: "send_image", mediaAssetId, ...(caption ? { caption } : {}) };
+    }
+    case "send_audio": {
+      const mediaAssetId = typeof a.mediaAssetId === "string" ? a.mediaAssetId.trim() : "";
+      if (!mediaAssetId) throw new Error("Media Library audio selection is required.");
+      return { type: "send_audio", mediaAssetId };
+    }
+    case "send_document": {
+      const mediaAssetId = typeof a.mediaAssetId === "string" ? a.mediaAssetId.trim() : "";
+      if (!mediaAssetId) throw new Error("Media Library document selection is required.");
+      const caption = typeof a.caption === "string" ? a.caption.trim().slice(0, 1024) : undefined;
+      const filename = typeof a.filename === "string" ? a.filename.trim().slice(0, 240) : undefined;
+      return {
+        type: "send_document",
+        mediaAssetId,
+        ...(caption ? { caption } : {}),
+        ...(filename ? { filename } : {}),
+      };
+    }
     case "assign_conversation": {
       const assignedUserId =
         a.assignedUserId === null || a.assignedUserId === ""
@@ -268,6 +274,17 @@ export function validateAutomationAction(action: unknown): AutomationAction {
         value: field === "status" ? value.toLowerCase() : value,
       };
     }
+    case "delay": {
+      const seconds = Math.round(Number(a.seconds));
+      if (!Number.isFinite(seconds) || seconds < 1 || seconds > 30) {
+        throw new Error("Delay duration must be between 1 and 30 seconds.");
+      }
+      return { type: "delay", seconds };
+    }
+    case "end_workflow": {
+      const note = typeof a.note === "string" ? a.note.trim().slice(0, 160) : undefined;
+      return { type: "end_workflow", ...(note ? { note } : {}) };
+    }
     default:
       throw new Error(`Unsupported automation action type: "${String(a.type)}".`);
   }
@@ -282,6 +299,8 @@ export function validateAutomationInput(input: {
   conditions?: unknown;
   actions?: unknown;
   elseActions?: unknown;
+  workflowGraph?: unknown;
+  timezone?: unknown;
   maxRetries?: unknown;
 }) {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 120) : "";
@@ -299,19 +318,47 @@ export function validateAutomationInput(input: {
       ? (input.status as AutomationStatus)
       : "paused";
 
+  const timezone =
+    typeof input.timezone === "string" && input.timezone.trim()
+      ? input.timezone.trim().slice(0, 64)
+      : "UTC";
+
+  let parsedGraph: WorkflowGraph | null = null;
+  if (input.workflowGraph !== undefined && input.workflowGraph !== null) {
+    const candidate = parseJsonSafe<WorkflowGraph | null>(input.workflowGraph, null);
+    const graphCheck = validateWorkflowGraph(candidate, {
+      requireConnectedAction: status === "active",
+    });
+    if (!graphCheck.valid) {
+      throw new Error(`Invalid workflow graph: ${graphCheck.errors[0]}`);
+    }
+    parsedGraph = candidate;
+  }
+
+  // Derive triggerType/triggerConfig from visual graph trigger node when provided
+  const graphTriggerNode = parsedGraph?.nodes.find((n) => n.type === "trigger");
+  const effectiveTriggerType =
+    input.triggerType !== undefined
+      ? input.triggerType
+      : graphTriggerNode?.data?.triggerType;
+  const effectiveTriggerConfig =
+    input.triggerConfig !== undefined
+      ? input.triggerConfig
+      : graphTriggerNode?.data?.triggerConfig;
+
   if (
-    typeof input.triggerType !== "string" ||
-    !VALID_TRIGGER_TYPES.has(input.triggerType as AutomationTriggerType)
+    typeof effectiveTriggerType !== "string" ||
+    !VALID_TRIGGER_TYPES.has(effectiveTriggerType as AutomationTriggerType)
   ) {
     throw new Error(
       "Invalid triggerType. Supported triggers: incoming_message, keyword, new_contact, conversation_assigned."
     );
   }
-  const triggerType = input.triggerType as AutomationTriggerType;
+  const triggerType = effectiveTriggerType as AutomationTriggerType;
 
   const rawTriggerConfig =
-    input.triggerConfig && typeof input.triggerConfig === "object" && !Array.isArray(input.triggerConfig)
-      ? (input.triggerConfig as Record<string, unknown>)
+    effectiveTriggerConfig && typeof effectiveTriggerConfig === "object" && !Array.isArray(effectiveTriggerConfig)
+      ? (effectiveTriggerConfig as Record<string, unknown>)
       : {};
 
   const triggerConfig: AutomationTriggerConfig = {};
@@ -366,10 +413,18 @@ export function validateAutomationInput(input: {
     };
   });
 
-  if (!Array.isArray(input.actions) || input.actions.length === 0) {
+  // Extract actions from graph if visual workflowGraph was supplied without legacy actions array
+  let rawActions: unknown[] = Array.isArray(input.actions) ? input.actions : [];
+  if (rawActions.length === 0 && parsedGraph) {
+    rawActions = parsedGraph.nodes
+      .filter((n) => n.type === "action" && n.data?.action)
+      .map((n) => n.data.action);
+  }
+
+  if (rawActions.length === 0 && (!parsedGraph || status === "active")) {
     throw new Error("At least one action is required for an automation workflow.");
   }
-  const thenActions = input.actions.slice(0, 15).map(validateAutomationAction);
+  const thenActions = rawActions.slice(0, 15).map(validateAutomationAction);
   const elseActions = Array.isArray(input.elseActions)
     ? input.elseActions.slice(0, 15).map(validateAutomationAction)
     : [];
@@ -389,6 +444,8 @@ export function validateAutomationInput(input: {
     conditions: { combinator, rules } as AutomationConditionGroup,
     actions: thenActions,
     elseActions,
+    workflowGraph: parsedGraph,
+    timezone,
     maxRetries,
   };
 }
@@ -421,6 +478,9 @@ export function normalizeAutomationRow(row: Record<string, unknown>): Normalized
     combinator: "all",
     rules: [],
   });
+  const parsedGraph = row.workflowGraph
+    ? parseJsonSafe<WorkflowGraph | null>(row.workflowGraph, null)
+    : null;
   return {
     id: String(row.id),
     organizationId: String(row.organizationId),
@@ -435,6 +495,9 @@ export function normalizeAutomationRow(row: Record<string, unknown>): Normalized
     },
     actions: actionSpec.thenActions,
     elseActions: actionSpec.elseActions || [],
+    workflowGraph: parsedGraph,
+    version: Number(row.version ?? 1),
+    timezone: typeof row.timezone === "string" && row.timezone.trim() ? row.timezone : "UTC",
     maxRetries: Number(row.maxRetries ?? 3),
     runCount: Number(row.runCount ?? 0),
     lastRunAt: row.lastRunAt ? new Date(row.lastRunAt as string | Date).toISOString() : null,
@@ -512,11 +575,22 @@ export function evaluateConditions(
       status?: string | null;
       assignedUserId?: string | null;
     } | null;
+    now?: Date;
+    timezone?: string;
   }
 ): boolean {
   if (!group?.rules || group.rules.length === 0) return true;
 
   const evalRule = (rule: AutomationConditionRule): boolean => {
+    if (rule.field === "time.business_hours") {
+      const within = isWithinBusinessHours(
+        rule.value || "Mon-Fri 09:00-18:00",
+        context.now || new Date(),
+        context.timezone || "UTC"
+      );
+      return rule.operator === "outside_business_hours" ? !within : within;
+    }
+
     const expected = (rule.value || "").trim().toLowerCase();
     const tags = parseTags(context.contact.tags).map((t) => t.toLowerCase());
 
@@ -781,6 +855,259 @@ async function executeSingleActionWithRetry(
         continue;
       }
 
+      if (action.type === "send_whatsapp_template") {
+        // Templates are permitted outside the 24-hour customer service window; still rate-limited & quota-enforced.
+        if (
+          !checkAutomationRateLimit(
+            ctx.organizationId,
+            ctx.contact.id,
+            now().getTime(),
+            maxMessagesPerContactPerMinute
+          )
+        ) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: "Rate limit exceeded for automated replies to this contact.",
+            errorType: "rate_limited",
+            retryable: false,
+          };
+        }
+
+        const sendRes = await sendMessage({
+          to: ctx.contact.phoneNumber,
+          type: "template",
+          template: {
+            name: action.templateName,
+            language: { code: action.languageCode || "en_US" },
+          },
+          organizationId: ctx.organizationId,
+          environment: ctx.environment,
+        });
+
+        if (sendRes.success) {
+          await db.message.create({
+            data: {
+              contactId: ctx.contact.id,
+              organizationId: ctx.organizationId,
+              environment: ctx.environment,
+              wamId: sendRes.messageId || undefined,
+              direction: "outbound",
+              content: `[Template: ${action.templateName}]`,
+              type: "template",
+              status: "sent",
+            },
+          });
+          if (ctx.conversationId && db?.conversation?.update) {
+            await db.conversation
+              .update({ where: { id: ctx.conversationId }, data: { lastMessageAt: now() } })
+              .catch(() => {});
+          }
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            messageId: sendRes.messageId,
+          };
+        }
+
+        lastError = sendRes.error || "WhatsApp template send failed.";
+        lastErrorType = sendRes.errorType;
+        if (!isRetryableWhatsAppResult(sendRes) || attempts >= ctx.maxRetries) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: lastError,
+            errorType: lastErrorType,
+            retryable: isRetryableWhatsAppResult(sendRes),
+          };
+        }
+        await sleep(Math.min(1000 * attempts, 3000));
+        continue;
+      }
+
+      if (
+        action.type === "send_image" ||
+        action.type === "send_audio" ||
+        action.type === "send_document"
+      ) {
+        // Media replies require an open 24-hour customer service window
+        const lastInbound = await db.message.findFirst({
+          where: {
+            contactId: ctx.contact.id,
+            organizationId: ctx.organizationId,
+            direction: "inbound",
+            environment: ctx.environment,
+          },
+          orderBy: { timestamp: "desc" },
+          select: { timestamp: true },
+        });
+        const windowStatus = calculateCustomerWindow(lastInbound?.timestamp);
+        if (!windowStatus.isOpen) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error:
+              "24-hour WhatsApp customer service window is closed. Media messages require an active session window or an approved template.",
+            errorType: "window_closed",
+            retryable: false,
+          };
+        }
+
+        if (
+          !checkAutomationRateLimit(
+            ctx.organizationId,
+            ctx.contact.id,
+            now().getTime(),
+            maxMessagesPerContactPerMinute
+          )
+        ) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: "Rate limit exceeded for automated replies to this contact.",
+            errorType: "rate_limited",
+            retryable: false,
+          };
+        }
+
+        // Strict tenant isolation: verify MediaAsset belongs to this organization
+        const asset = await db.mediaAsset?.findFirst({
+          where: { id: action.mediaAssetId, organizationId: ctx.organizationId },
+        });
+        if (!asset) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: "Selected Media Library file was not found in your workspace.",
+            retryable: false,
+          };
+        }
+
+        const expectedMediaType =
+          action.type === "send_image"
+            ? "image"
+            : action.type === "send_audio"
+            ? "audio"
+            : "document";
+
+        const fileBuffer = await readPrivateMediaObject({
+          organizationId: ctx.organizationId,
+          storageKey: asset.storageKey,
+          storageProvider: asset.storageProvider,
+        });
+
+        const uploadRes = await uploadMediaToWhatsApp({
+          organizationId: ctx.organizationId,
+          environment: ctx.environment,
+          buffer: fileBuffer,
+          mimeType: asset.mimeType,
+          fileName: asset.fileName,
+        });
+        if (!uploadRes.success || !uploadRes.mediaId) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: uploadRes.error || "Failed to upload media to WhatsApp.",
+            retryable: false,
+          };
+        }
+
+        const renderedCaption =
+          "caption" in action && action.caption
+            ? interpolateTemplate(action.caption, {
+                contactName: ctx.contact.name || `+${ctx.contact.phoneNumber}`,
+                contactPhone: ctx.contact.phoneNumber,
+                messageContent: ctx.messageContent,
+              })
+            : undefined;
+
+        const sendRes = await sendMessage({
+          to: ctx.contact.phoneNumber,
+          type: expectedMediaType,
+          media: {
+            id: uploadRes.mediaId,
+            caption: renderedCaption,
+            filename:
+              action.type === "send_document"
+                ? action.filename || asset.fileName
+                : undefined,
+          },
+          organizationId: ctx.organizationId,
+          environment: ctx.environment,
+        });
+
+        if (sendRes.success) {
+          await db.message.create({
+            data: {
+              contactId: ctx.contact.id,
+              organizationId: ctx.organizationId,
+              environment: ctx.environment,
+              wamId: sendRes.messageId || undefined,
+              direction: "outbound",
+              content: renderedCaption || `[${expectedMediaType.toUpperCase()}: ${asset.fileName}]`,
+              type: expectedMediaType,
+              status: "sent",
+              mediaAssetId: asset.id,
+              mediaId: uploadRes.mediaId,
+              mediaMimeType: asset.mimeType,
+              mediaFileName: asset.fileName,
+            },
+          });
+          if (ctx.conversationId && db?.conversation?.update) {
+            await db.conversation
+              .update({ where: { id: ctx.conversationId }, data: { lastMessageAt: now() } })
+              .catch(() => {});
+          }
+          return {
+            actionType: action.type,
+            branch,
+            success: true,
+            attempts,
+            messageId: sendRes.messageId,
+          };
+        }
+
+        lastError = sendRes.error || "WhatsApp media send failed.";
+        lastErrorType = sendRes.errorType;
+        if (!isRetryableWhatsAppResult(sendRes) || attempts >= ctx.maxRetries) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: lastError,
+            errorType: lastErrorType,
+            retryable: isRetryableWhatsAppResult(sendRes),
+          };
+        }
+        await sleep(Math.min(1000 * attempts, 3000));
+        continue;
+      }
+
+      if (action.type === "delay") {
+        const clampedSeconds = Math.min(30, Math.max(1, Math.round(Number(action.seconds) || 1)));
+        await sleep(clampedSeconds * 1000);
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "end_workflow") {
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
       if (action.type === "add_contact_tag") {
         const currentTags = parseTags(ctx.contact.tags);
         const exists = currentTags.some((t) => t.toLowerCase() === action.tag.toLowerCase());
@@ -830,14 +1157,26 @@ async function executeSingleActionWithRetry(
       if (action.type === "assign_conversation") {
         // Verify target assignee belongs to the SAME organization (strict tenant isolation)
         if (action.assignedUserId) {
-          const assignee = await db.user.findFirst({
-            where: {
-              id: action.assignedUserId,
-              organizationId: ctx.organizationId,
-              status: "active",
-            },
-            select: { id: true },
-          });
+          let assignee: { id: string } | null = null;
+          try {
+            assignee = await db.user.findFirst({
+              where: {
+                id: action.assignedUserId,
+                organizationId: ctx.organizationId,
+                status: "active",
+              },
+              select: { id: true },
+            });
+          } catch (colErr) {
+            if (!isMissingTableOrColumnError(colErr)) throw colErr;
+            assignee = await db.user.findFirst({
+              where: {
+                id: action.assignedUserId,
+                organizationId: ctx.organizationId,
+              },
+              select: { id: true },
+            });
+          }
           if (!assignee) {
             return {
               actionType: action.type,
@@ -1120,7 +1459,12 @@ export async function executeAutomationWorkflow(
     }
   }
 
-  const matchedConditions = evaluateConditions(automation.conditions, {
+  const actionResults: ActionExecutionOutcome[] = [];
+  let totalAttempts = 0;
+  let matchedConditions = true;
+  let branchExecuted: "then" | "else" | "none" = "none";
+
+  const evalContext = {
     messageContent: event.messageContent,
     messageType: event.messageType,
     contact,
@@ -1131,41 +1475,128 @@ export async function executeAutomationWorkflow(
             event.assignedUserId !== undefined ? event.assignedUserId : conversation.assignedUserId,
         }
       : { status: "open", assignedUserId: event.assignedUserId ?? null },
-  });
+    now: deps.now(),
+    timezone: automation.timezone || "UTC",
+  };
 
-  const branchExecuted: "then" | "else" | "none" = matchedConditions
-    ? "then"
-    : automation.elseActions.length > 0
-    ? "else"
-    : "none";
+  if (automation.workflowGraph && automation.workflowGraph.nodes?.length > 0) {
+    // Visual Graph Traversal Engine: executes the actual connected node sequence with loop guards
+    const graph = automation.workflowGraph;
+    const nodeMap = new Map<string, WorkflowGraphNode>(graph.nodes.map((n) => [n.id, n]));
+    const outgoingMap = new Map<string, WorkflowGraphEdge[]>();
+    for (const edge of graph.edges || []) {
+      const list = outgoingMap.get(edge.source) || [];
+      list.push(edge);
+      outgoingMap.set(edge.source, list);
+    }
 
-  const actionsToRun =
-    branchExecuted === "then"
-      ? automation.actions
-      : branchExecuted === "else"
-      ? automation.elseActions
-      : [];
+    const triggerNode = graph.nodes.find((n) => n.type === "trigger");
+    if (triggerNode) {
+      const visited = new Set<string>([triggerNode.id]);
+      const queue: Array<{ nodeId: string; branch: "then" | "else" }> = [];
+      for (const edge of outgoingMap.get(triggerNode.id) || []) {
+        queue.push({ nodeId: edge.target, branch: "then" });
+      }
 
-  const actionResults: ActionExecutionOutcome[] = [];
-  let totalAttempts = 0;
+      let steps = 0;
+      while (queue.length > 0 && steps < MAX_GRAPH_EXECUTION_STEPS) {
+        const current = queue.shift()!;
+        if (visited.has(current.nodeId)) continue;
+        visited.add(current.nodeId);
+        steps += 1;
 
-  for (const action of actionsToRun) {
-    const outcome = await executeSingleActionWithRetry(
-      action,
-      branchExecuted === "else" ? "else" : "then",
-      {
-        organizationId: event.organizationId,
-        environment,
-        contact,
-        conversationId: conversation?.id || null,
-        messageContent: event.messageContent || "",
-        maxRetries: automation.maxRetries,
-        dryRun: Boolean(event.dryRun),
-      },
-      deps
-    );
-    actionResults.push(outcome);
-    totalAttempts += outcome.attempts;
+        const node = nodeMap.get(current.nodeId);
+        if (!node) continue;
+
+        if (node.type === "end") {
+          continue;
+        }
+
+        if (node.type === "condition") {
+          const condGroup: AutomationConditionGroup = node.data?.conditionGroup || {
+            combinator: "all",
+            rules: [],
+          };
+          const passed = evaluateConditions(condGroup, evalContext);
+          matchedConditions = passed;
+          branchExecuted = passed ? "then" : "else";
+          const desiredHandle = passed ? "true" : "false";
+          const edges = outgoingMap.get(node.id) || [];
+          const matchedEdges = edges.filter((e) => {
+            const h = (e.sourceHandle || "").toLowerCase();
+            if (h) return h === desiredHandle;
+            return passed; // unlabeled edges default to TRUE branch
+          });
+          for (const e of matchedEdges) {
+            queue.push({ nodeId: e.target, branch: passed ? "then" : "else" });
+          }
+          continue;
+        }
+
+        if (node.type === "action" && node.data?.action) {
+          if (branchExecuted === "none") branchExecuted = current.branch;
+          const outcome = await executeSingleActionWithRetry(
+            node.data.action,
+            current.branch,
+            {
+              organizationId: event.organizationId,
+              environment,
+              contact,
+              conversationId: conversation?.id || null,
+              messageContent: event.messageContent || "",
+              maxRetries: automation.maxRetries,
+              dryRun: Boolean(event.dryRun),
+            },
+            deps
+          );
+          actionResults.push(outcome);
+          totalAttempts += outcome.attempts;
+
+          if (node.data.action.type === "end_workflow") {
+            continue;
+          }
+          for (const e of outgoingMap.get(node.id) || []) {
+            queue.push({ nodeId: e.target, branch: current.branch });
+          }
+        }
+      }
+    }
+  } else {
+    // Backward-compatible linear workflow execution
+    matchedConditions = evaluateConditions(automation.conditions, evalContext);
+
+    branchExecuted = matchedConditions
+      ? "then"
+      : automation.elseActions.length > 0
+      ? "else"
+      : "none";
+
+    const actionsToRun =
+      branchExecuted === "then"
+        ? automation.actions
+        : branchExecuted === "else"
+        ? automation.elseActions
+        : [];
+
+    for (const action of actionsToRun) {
+      const outcome = await executeSingleActionWithRetry(
+        action,
+        branchExecuted === "else" ? "else" : "then",
+        {
+          organizationId: event.organizationId,
+          environment,
+          contact,
+          conversationId: conversation?.id || null,
+          messageContent: event.messageContent || "",
+          maxRetries: automation.maxRetries,
+          dryRun: Boolean(event.dryRun),
+        },
+        deps
+      );
+      actionResults.push(outcome);
+      totalAttempts += outcome.attempts;
+      if (action.type === "end_workflow") break;
+    }
   }
 
   const actionsExecuted = actionResults.length;
@@ -1312,20 +1743,48 @@ export async function createOrganizationAutomation(
   db: DbClient = prisma
 ) {
   const validated = validateAutomationInput(rawInput);
-  const created = await db.automation.create({
-    data: {
-      organizationId,
-      name: validated.name,
-      description: validated.description,
-      status: validated.status,
-      triggerType: validated.triggerType,
-      triggerConfig: JSON.stringify(validated.triggerConfig),
-      conditions: JSON.stringify(validated.conditions),
-      actions: serializeActionsPayload(validated.actions, validated.elseActions),
-      maxRetries: validated.maxRetries,
-      createdBy: userEmail,
-    },
-  });
+  const graphJson = validated.workflowGraph
+    ? JSON.stringify(validated.workflowGraph)
+    : JSON.stringify(
+        buildGraphFromLinearAutomation({
+          triggerType: validated.triggerType,
+          triggerConfig: validated.triggerConfig,
+          conditions: validated.conditions,
+          actions: validated.actions,
+          elseActions: validated.elseActions,
+        })
+      );
+
+  const baseData = {
+    organizationId,
+    name: validated.name,
+    description: validated.description,
+    status: validated.status,
+    triggerType: validated.triggerType,
+    triggerConfig: JSON.stringify(validated.triggerConfig),
+    conditions: JSON.stringify(validated.conditions),
+    actions: serializeActionsPayload(validated.actions, validated.elseActions),
+    maxRetries: validated.maxRetries,
+    createdBy: userEmail,
+  };
+
+  let created;
+  try {
+    created = await db.automation.create({
+      data: {
+        ...baseData,
+        workflowGraph: graphJson,
+        version: 1,
+        timezone: validated.timezone,
+      },
+    });
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) {
+      created = await db.automation.create({ data: baseData });
+    } else {
+      throw err;
+    }
+  }
   return normalizeAutomationRow(created);
 }
 
@@ -1344,12 +1803,20 @@ export async function updateOrganizationAutomation(
 
   const normalizedExisting = normalizeAutomationRow(existing);
 
-  // Support fast status-only toggle (activate / pause) without re-sending entire payload
+  // Support fast status-only toggle (activate / pause) with pre-activation graph validation
   if (
     Object.keys(rawInput).length === 1 &&
     typeof rawInput.status === "string" &&
     VALID_STATUSES.has(rawInput.status as AutomationStatus)
   ) {
+    if (rawInput.status === "active" && normalizedExisting.workflowGraph) {
+      const check = validateWorkflowGraph(normalizedExisting.workflowGraph, {
+        requireConnectedAction: true,
+      });
+      if (!check.valid) {
+        throw new Error(`Invalid workflow graph: ${check.errors[0]}`);
+      }
+    }
     const updated = await db.automation.update({
       where: { id: automationId },
       data: { status: rawInput.status },
@@ -1371,23 +1838,46 @@ export async function updateOrganizationAutomation(
     actions: rawInput.actions !== undefined ? rawInput.actions : normalizedExisting.actions,
     elseActions:
       rawInput.elseActions !== undefined ? rawInput.elseActions : normalizedExisting.elseActions,
+    workflowGraph:
+      rawInput.workflowGraph !== undefined ? rawInput.workflowGraph : normalizedExisting.workflowGraph,
+    timezone:
+      rawInput.timezone !== undefined ? rawInput.timezone : normalizedExisting.timezone,
     maxRetries:
       rawInput.maxRetries !== undefined ? rawInput.maxRetries : normalizedExisting.maxRetries,
   });
 
-  const updated = await db.automation.update({
-    where: { id: automationId },
-    data: {
-      name: merged.name,
-      description: merged.description,
-      status: merged.status,
-      triggerType: merged.triggerType,
-      triggerConfig: JSON.stringify(merged.triggerConfig),
-      conditions: JSON.stringify(merged.conditions),
-      actions: serializeActionsPayload(merged.actions, merged.elseActions),
-      maxRetries: merged.maxRetries,
-    },
-  });
+  const baseUpdate = {
+    name: merged.name,
+    description: merged.description,
+    status: merged.status,
+    triggerType: merged.triggerType,
+    triggerConfig: JSON.stringify(merged.triggerConfig),
+    conditions: JSON.stringify(merged.conditions),
+    actions: serializeActionsPayload(merged.actions, merged.elseActions),
+    maxRetries: merged.maxRetries,
+  };
+
+  let updated;
+  try {
+    updated = await db.automation.update({
+      where: { id: automationId },
+      data: {
+        ...baseUpdate,
+        workflowGraph: merged.workflowGraph ? JSON.stringify(merged.workflowGraph) : null,
+        version: { increment: 1 },
+        timezone: merged.timezone,
+      },
+    });
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) {
+      updated = await db.automation.update({
+        where: { id: automationId },
+        data: baseUpdate,
+      });
+    } else {
+      throw err;
+    }
+  }
 
   return normalizeAutomationRow(updated);
 }
@@ -1405,20 +1895,36 @@ export async function duplicateOrganizationAutomation(
     throw new Error("Automation workflow not found.");
   }
 
-  const copy = await db.automation.create({
-    data: {
-      organizationId,
-      name: `${existing.name} (Copy)`.slice(0, 120),
-      description: existing.description,
-      status: "paused", // Duplicates always start paused for safety
-      triggerType: existing.triggerType,
-      triggerConfig: existing.triggerConfig,
-      conditions: existing.conditions,
-      actions: existing.actions,
-      maxRetries: existing.maxRetries,
-      createdBy: userEmail,
-    },
-  });
+  const baseCopy = {
+    organizationId,
+    name: `${existing.name} (Copy)`.slice(0, 120),
+    description: existing.description,
+    status: "paused", // Duplicates always start paused for safety
+    triggerType: existing.triggerType,
+    triggerConfig: existing.triggerConfig,
+    conditions: existing.conditions,
+    actions: existing.actions,
+    maxRetries: existing.maxRetries,
+    createdBy: userEmail,
+  };
+
+  let copy;
+  try {
+    copy = await db.automation.create({
+      data: {
+        ...baseCopy,
+        workflowGraph: existing.workflowGraph ?? null,
+        version: 1,
+        timezone: existing.timezone || "UTC",
+      },
+    });
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) {
+      copy = await db.automation.create({ data: baseCopy });
+    } else {
+      throw err;
+    }
+  }
 
   return normalizeAutomationRow(copy);
 }

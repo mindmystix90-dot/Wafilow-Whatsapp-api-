@@ -16,7 +16,16 @@ import {
   ArrowUpRight,
   CheckCircle2,
   XCircle,
+  Database,
 } from "lucide-react";
+
+interface SchemaHealthStatus {
+  healthy: boolean;
+  missingTables: string[];
+  missingColumns: Array<{ table: string; column: string }>;
+  appliedMigrationsCount: number;
+  hasMigrationsTable: boolean;
+}
 
 interface DashboardMetrics {
   currency: string;
@@ -67,6 +76,7 @@ interface DashboardMetrics {
 
 export default function AdminDashboardPage() {
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
+  const [schemaHealth, setSchemaHealth] = useState<SchemaHealthStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -77,12 +87,21 @@ export default function AdminDashboardPage() {
       const url = forceRefresh
         ? "/api/admin/dashboard/stats?refresh=1"
         : "/api/admin/dashboard/stats";
-      const res = await fetch(url, { cache: "no-store" });
+      const [res, schemaRes] = await Promise.all([
+        fetch(url, { cache: "no-store" }),
+        fetch("/api/admin/schema-status", { cache: "no-store" }).catch(() => null),
+      ]);
       const data = await res.json();
       if (res.ok && data.success) {
         setMetrics(data);
       } else {
         setError(data.error || "Failed to load platform metrics.");
+      }
+      if (schemaRes && schemaRes.ok) {
+        const schemaData = await schemaRes.json().catch(() => null);
+        if (schemaData?.success) {
+          setSchemaHealth(schemaData);
+        }
       }
     } catch {
       setError("Network error while loading platform metrics.");
@@ -132,6 +151,31 @@ export default function AdminDashboardPage() {
     >
       {error && (
         <AdminAlert variant="error" message={error} onDismiss={() => setError(null)} />
+      )}
+
+      {schemaHealth && !schemaHealth.healthy && (
+        <div className="mb-5 p-4 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs flex items-start gap-3">
+          <Database className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-bold">Pending Database Migrations Detected</div>
+            <p className="leading-relaxed">
+              This database is missing{" "}
+              {schemaHealth.missingTables.length > 0
+                ? `tables (${schemaHealth.missingTables.join(", ")})`
+                : ""}
+              {schemaHealth.missingTables.length > 0 && schemaHealth.missingColumns.length > 0
+                ? " and "
+                : ""}
+              {schemaHealth.missingColumns.length > 0
+                ? `columns (${schemaHealth.missingColumns
+                    .map((c) => `${c.table}.${c.column}`)
+                    .slice(0, 8)
+                    .join(", ")}${schemaHealth.missingColumns.length > 8 ? "…" : ""})`
+                : ""}
+              . Run the reviewed Prisma baseline and <code className="font-mono">npx prisma migrate deploy</code> sequence to activate full schema parity.
+            </p>
+          </div>
+        </div>
       )}
 
       {loading && !metrics ? (

@@ -107,3 +107,69 @@ export function isMissingTableOrColumnError(error: unknown): boolean {
   return false;
 }
 
+/**
+ * Detects whether an error originated from Prisma or PostgreSQL so raw schema details,
+ * table/column names, or invocation traces are never exposed in customer-facing API responses.
+ */
+export function isDatabaseError(error: unknown): boolean {
+  if (isMissingTableOrColumnError(error)) return true;
+  if (!error || typeof error !== "object") return false;
+
+  const err = error as { name?: string; code?: unknown; message?: string };
+  if (typeof err.name === "string" && err.name.toLowerCase().includes("prisma")) {
+    return true;
+  }
+  if (typeof err.code === "string" && /^P\d{4}$/.test(err.code)) {
+    return true;
+  }
+  if (typeof err.message === "string") {
+    const m = err.message;
+    if (
+      m.includes("Invalid `prisma.") ||
+      m.includes("Invalid prisma.") ||
+      m.includes("PrismaClient") ||
+      m.includes("does not exist in the current database") ||
+      m.includes("Can't reach database server") ||
+      m.includes("ECONNREFUSED") ||
+      m.includes("Timed out fetching a new connection")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Converts unknown runtime/database errors into safe, user-appropriate HTTP status and message.
+ * Never leaks Prisma invocation strings, SQL errors, or column names to clients.
+ */
+export function sanitizeErrorForClient(
+  error: unknown,
+  fallbackMessage = "An unexpected error occurred. Please try again."
+): { message: string; statusCode: number } {
+  if (isMissingTableOrColumnError(error)) {
+    return {
+      message:
+        "A database update is pending for this feature. Please contact your administrator or try again shortly.",
+      statusCode: 503,
+    };
+  }
+  if (isDatabaseError(error)) {
+    return {
+      message: "Service is temporarily unavailable. Please try again in a moment.",
+      statusCode: 503,
+    };
+  }
+  if (error instanceof Error && error.message) {
+    return {
+      message: error.message,
+      statusCode: 500,
+    };
+  }
+  return {
+    message: fallbackMessage,
+    statusCode: 500,
+  };
+}
+
+

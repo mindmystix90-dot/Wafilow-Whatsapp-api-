@@ -180,7 +180,14 @@ export async function POST(req: NextRequest) {
         try {
           const account = await prisma.account.findFirst({
             where: { providerAccountId: metaUserId },
-            include: { user: true },
+            select: {
+              user: {
+                select: {
+                  id: true,
+                  organizationId: true,
+                },
+              },
+            },
           });
 
           if (account?.user?.organizationId) {

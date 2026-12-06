@@ -14,6 +14,8 @@ export async function GET(req: NextRequest) {
 
     const { searchParams } = new URL(req.url);
     const rawEnv = searchParams.get("environment") || "production";
+    const assignedToFilter = (searchParams.get("assignedTo") || "all").trim();
+
     let environment: WhatsAppEnvironment = "production";
     try {
       environment = validateEnvironment(rawEnv);
@@ -48,8 +50,66 @@ export async function GET(req: NextRequest) {
       orderBy: { updatedAt: "desc" },
     });
 
-    // Compute 24-hour customer service window strictly from latest INBOUND messages
     const contactIds = contacts.map((c) => c.id);
+
+    // Load Conversation records for assigned agent lookup (safe fallback if column not migrated yet)
+    const assignmentMap = new Map<
+      string,
+      {
+        conversationId: string;
+        assignedUserId: string | null;
+        assignedUserName: string | null;
+        assignedUserEmail: string | null;
+      }
+    >();
+
+    if (contactIds.length > 0) {
+      try {
+        const convRows = await prisma.conversation.findMany({
+          where: {
+            contactId: { in: contactIds },
+            organizationId: orgId,
+            environment,
+          },
+          select: {
+            id: true,
+            contactId: true,
+            assignedUserId: true,
+          },
+        });
+
+        const assigneeIds = Array.from(
+          new Set(convRows.map((r) => r.assignedUserId).filter((id): id is string => Boolean(id)))
+        );
+
+        const assigneeLookup = new Map<string, { name: string | null; email: string | null }>();
+        if (assigneeIds.length > 0) {
+          const users = await prisma.user.findMany({
+            where: { id: { in: assigneeIds }, organizationId: orgId },
+            select: { id: true, name: true, email: true },
+          });
+          for (const u of users) {
+            assigneeLookup.set(u.id, { name: u.name, email: u.email });
+          }
+        }
+
+        for (const row of convRows) {
+          const assignee = row.assignedUserId ? assigneeLookup.get(row.assignedUserId) : null;
+          assignmentMap.set(row.contactId, {
+            conversationId: row.id,
+            assignedUserId: row.assignedUserId ?? null,
+            assignedUserName: assignee?.name ?? null,
+            assignedUserEmail: assignee?.email ?? null,
+          });
+        }
+      } catch (convErr) {
+        if (!isMissingTableOrColumnError(convErr)) {
+          console.warn("[Conversations] Assignment lookup warning:", convErr);
+        }
+      }
+    }
+
+    // Compute 24-hour customer service window strictly from latest INBOUND messages
     let inboundMap = new Map<string, Date>();
     if (contactIds.length > 0) {
       try {
@@ -72,7 +132,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const conversations = contacts.map((c) => {
+    let conversations = contacts.map((c) => {
       const latestMsg = c.messages[0];
       const tagsArray = c.tags
         ? c.tags.split(",").map((t) => t.trim()).filter(Boolean)
@@ -91,9 +151,11 @@ export async function GET(req: NextRequest) {
 
       const lastInboundTimestamp = inboundMap.get(c.id) || null;
       const windowStatus = calculateCustomerWindow(lastInboundTimestamp);
+      const assignment = assignmentMap.get(c.id);
 
       return {
         id: c.id,
+        conversationId: assignment?.conversationId ?? null,
         name: c.name || `+${c.phoneNumber}`,
         phone: c.phoneNumber.startsWith("+") ? c.phoneNumber : `+${c.phoneNumber}`,
         rawPhone: c.phoneNumber,
@@ -110,8 +172,19 @@ export async function GET(req: NextRequest) {
         windowExpiresAt: windowStatus.expiresAt ? windowStatus.expiresAt.toISOString() : null,
         remainingHours: windowStatus.remainingHours,
         remainingMinutes: windowStatus.remainingMinutes,
+        assignedUserId: assignment?.assignedUserId ?? null,
+        assignedUserName: assignment?.assignedUserName ?? null,
+        assignedUserEmail: assignment?.assignedUserEmail ?? null,
       };
     });
+
+    if (assignedToFilter === "unassigned") {
+      conversations = conversations.filter((c) => !c.assignedUserId);
+    } else if (assignedToFilter === "me") {
+      conversations = conversations.filter((c) => c.assignedUserId === sessionUser.userId);
+    } else if (assignedToFilter && assignedToFilter !== "all") {
+      conversations = conversations.filter((c) => c.assignedUserId === assignedToFilter);
+    }
 
     return NextResponse.json({
       success: true,
@@ -167,12 +240,22 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
+    let assigneeInfo: { id: string; name: string | null; email: string | null } | null = null;
     if (assignedUserId) {
-      const assignee = await prisma.user.findFirst({
-        where: { id: assignedUserId, organizationId: orgId, status: "active" },
-        select: { id: true, name: true, email: true },
-      });
-      if (!assignee) {
+      try {
+        assigneeInfo = await prisma.user.findFirst({
+          where: { id: assignedUserId, organizationId: orgId, status: "active" },
+          select: { id: true, name: true, email: true },
+        });
+      } catch (err) {
+        if (!isMissingTableOrColumnError(err)) throw err;
+        assigneeInfo = await prisma.user.findFirst({
+          where: { id: assignedUserId, organizationId: orgId },
+          select: { id: true, name: true, email: true },
+        });
+      }
+
+      if (!assigneeInfo) {
         return NextResponse.json(
           { success: false, error: "Selected assignee does not belong to your workspace." },
           { status: 400 }
@@ -180,13 +263,15 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    let conversation = await prisma.conversation.findFirst({
-      where: { contactId: contact.id, organizationId: orgId, environment },
-      select: { id: true, assignedUserId: true },
-    }).catch((err) => {
-      if (isMissingTableOrColumnError(err)) return null;
-      throw err;
-    });
+    let conversation = await prisma.conversation
+      .findFirst({
+        where: { contactId: contact.id, organizationId: orgId, environment },
+        select: { id: true, assignedUserId: true },
+      })
+      .catch((err) => {
+        if (isMissingTableOrColumnError(err)) return null;
+        throw err;
+      });
 
     const previousAssignee = conversation?.assignedUserId ?? null;
 
@@ -225,12 +310,14 @@ export async function PATCH(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      conversation,
+      conversation: {
+        ...conversation,
+        assignedUserName: assigneeInfo?.name ?? null,
+        assignedUserEmail: assigneeInfo?.email ?? null,
+      },
       message: assignedUserId ? "Conversation assigned." : "Conversation unassigned.",
     });
   } catch (error: unknown) {
     return handleAuthError(error);
   }
 }
-
-

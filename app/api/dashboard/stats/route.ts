@@ -119,6 +119,7 @@ export async function GET(req: NextRequest) {
     let messagesSentToday = 0;
     let messagesDeliveredToday = 0;
     for (const row of todayOutboundGroups) {
+      if (row.status === "failed") continue;
       const cnt = row._count?._all ?? 0;
       messagesSentToday += cnt;
       if (row.status === "delivered" || row.status === "read") {

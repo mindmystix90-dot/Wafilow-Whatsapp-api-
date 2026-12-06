@@ -35,21 +35,23 @@ model Session {
 }
 
 model User {
-  id                  String               @id @default(cuid())
-  name                String?
-  email               String?              @unique
-  emailVerified       DateTime?
-  image               String?
-  password            String?
-  role                String               @default("user")
-  status              String               @default("active")
-  sessionVersion      Int                  @default(1)
-  organizationId      String?
-  organization        Organization?        @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  id                    String               @id @default(cuid())
+  name                  String?
+  email                 String?              @unique
+  emailVerified         DateTime?
+  image                 String?
+  password              String?
+  role                  String               @default("user")
+  status                String               @default("active")
+  sessionVersion        Int                  @default(1)
+  organizationId        String?
+  organization          Organization?        @relation(fields: [organizationId], references: [id], onDelete: SetNull)
   accounts              Account[]
   sessions              Session[]
   passwordResetTokens   PasswordResetToken[]
   assignedConversations Conversation[]       @relation("AssignedConversations")
+  mediaAssets           MediaAsset[]
+  sentTeamInvites       TeamInvite[]         @relation("InvitedTeamMembers")
   createdAt             DateTime             @default(now())
   updatedAt             DateTime             @updatedAt
 
@@ -67,28 +69,30 @@ model VerificationToken {
 }
 
 model Organization {
-  id                  String                    @id @default(cuid())
-  name                String                    @default("Default Organization")
-  status              String                    @default("active") // "active" | "suspended"
-  planTier            String                    @default("starter") // "free" | "starter" | "growth" | "pro" | "enterprise"
-  monthlyLimit        Int?                      // Custom override limit. If null, defaults to PLAN_LIMITS[planTier]
-  wabaId              String?                   @unique
-  phoneNumberId       String?                   @unique
-  displayPhoneNumber  String?
-  accessToken         String?
-  webhookVerifyToken  String?
-  createdAt           DateTime                  @default(now())
-  updatedAt           DateTime                  @updatedAt
-  users               User[]
-  contacts            Contact[]
-  conversations       Conversation[]
-  messages            Message[]
-  wabaAccounts        WhatsAppBusinessAccount[]
+  id                   String                    @id @default(cuid())
+  name                 String                    @default("Default Organization")
+  status               String                    @default("active") // "active" | "suspended"
+  planTier             String                    @default("trial") // "trial" | "free" | "starter" | "growth" | "pro" | "enterprise"
+  monthlyLimit         Int?                      // Custom override limit. If null, defaults to PLAN_LIMITS[planTier]
+  wabaId               String?                   @unique
+  phoneNumberId        String?                   @unique
+  displayPhoneNumber   String?
+  accessToken          String?
+  webhookVerifyToken   String?
+  createdAt            DateTime                  @default(now())
+  updatedAt            DateTime                  @updatedAt
+  users                User[]
+  contacts             Contact[]
+  conversations        Conversation[]
+  messages             Message[]
+  wabaAccounts         WhatsAppBusinessAccount[]
   whatsappConnections  WhatsAppConnection[]
   tenantBilling        TenantBilling?
   subscriptionHistory  SubscriptionHistory[]
   automations          Automation[]
   automationExecutions AutomationExecution[]
+  mediaAssets          MediaAsset[]
+  teamInvites          TeamInvite[]
 
   @@index([status])
   @@index([planTier])
@@ -206,19 +210,72 @@ model Message {
   wamId          String?  @unique
   direction      String // "inbound" | "outbound"
   content        String
-  type           String   @default("text")
+  type           String   @default("text") // "text" | "template" | "image" | "audio" | "video" | "document"
   status         String   @default("sent") // "sent" | "delivered" | "read" | "failed"
   errorMessage   String?
+  mediaAssetId   String?
+  mediaId        String?
+  mediaUrl       String?
+  mediaMimeType  String?
+  mediaFileName  String?
   timestamp      DateTime @default(now())
 
   contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  mediaAsset   MediaAsset?   @relation(fields: [mediaAssetId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, direction, timestamp(sort: Desc)])
   @@index([organizationId, environment, status])
   @@index([contactId, environment, timestamp(sort: Desc)])
+  @@index([mediaAssetId])
   @@index([status])
   @@index([timestamp(sort: Desc)])
+}
+
+model MediaAsset {
+  id               String   @id @default(cuid())
+  organizationId   String
+  uploadedByUserId String?
+  folder           String   @default("General")
+  fileName         String
+  storageKey       String   @unique
+  storageProvider  String   @default("r2") // "r2" | "s3" | "gcs" | "local"
+  mimeType         String
+  fileSize         Int
+  mediaType        String   // "image" | "audio" | "video" | "document"
+  metaMediaId      String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  uploadedBy   User?        @relation(fields: [uploadedByUserId], references: [id], onDelete: SetNull)
+  messages     Message[]
+
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@index([organizationId, mediaType])
+  @@index([organizationId, folder])
+}
+
+model TeamInvite {
+  id              String    @id @default(cuid())
+  organizationId  String
+  email           String
+  role            String    @default("agent") // "owner" | "admin" | "agent"
+  tokenHash       String    @unique
+  status          String    @default("pending") // "pending" | "accepted" | "revoked" | "expired"
+  invitedByUserId String?
+  invitedByEmail  String?
+  expiresAt       DateTime
+  acceptedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User?        @relation("InvitedTeamMembers", fields: [invitedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, status])
+  @@index([organizationId, email])
+  @@index([expiresAt])
 }
 
 model AuditLog {
@@ -279,7 +336,7 @@ model TenantBilling {
   id                       String            @id @default(cuid())
   organizationId           String            @unique
   subscriptionPlanId       String?
-  planTier                 String            @default("starter")
+  planTier                 String            @default("trial")
   billingCycle             String            @default("monthly") // "monthly" | "quarterly" | "annual" | "custom"
   amountCents              Int               @default(0) // Integer minor units (paise for INR, cents for legacy USD)
   currency                 String            @default("INR")
@@ -372,6 +429,9 @@ model Automation {
   triggerConfig  String    @default("{}") // JSON string
   conditions     String    @default("{\"combinator\":\"all\",\"rules\":[]}") // JSON string
   actions        String    @default("[]") // JSON string
+  workflowGraph  String?   // JSON React Flow graph { nodes, edges, viewport }
+  version        Int       @default(1)
+  timezone       String    @default("UTC")
   maxRetries     Int       @default(3)
   runCount       Int       @default(0)
   lastRunAt      DateTime?

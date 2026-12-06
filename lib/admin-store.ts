@@ -12,6 +12,7 @@ import {
 } from "@/lib/currency";
 import { calculateTrialState, MS_PER_DAY, startOrganizationTrialTx, TrialState } from "@/lib/trial";
 import { listSubscriptionHistory, PLAN_PRICING_INR_PAISE } from "@/lib/plans";
+import { getOrganizationStorageQuota } from "@/lib/media-storage";
 import bcrypt from "bcryptjs";
 
 export interface SuperAdminDashboardMetrics {
@@ -498,7 +499,10 @@ export async function updateOrganization(
   db: DbClient = prisma
 ) {
   try {
-    const current = await db.organization.findUnique({ where: { id } });
+    const current = await db.organization.findUnique({
+      where: { id },
+      select: { id: true, name: true },
+    });
     if (!current) throw new Error("Organization not found");
 
     const updateData: {
@@ -799,7 +803,35 @@ export async function updateUserAdmin(
   admin: { adminId: string; adminEmail: string },
   db: DbClient = prisma
 ) {
-  const existing = await db.user.findUnique({ where: { id: userId } });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let existing: any;
+  try {
+    existing = await db.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        status: true,
+        sessionVersion: true,
+        organizationId: true,
+      },
+    });
+  } catch (colErr) {
+    if (isMissingTableOrColumnError(colErr)) {
+      existing = await db.user.findUnique({
+        where: { id: userId },
+        select: { id: true, name: true, email: true, role: true, organizationId: true },
+      });
+      if (existing) {
+        existing.status = "active";
+        existing.sessionVersion = 1;
+      }
+    } else {
+      throw colErr;
+    }
+  }
   if (!existing) {
     throw new Error("User not found.");
   }
@@ -820,7 +852,10 @@ export async function updateUserAdmin(
       throw new Error("Please enter a valid email address.");
     }
     if (normalizedEmail !== (existing.email || "").toLowerCase().trim()) {
-      const collision = await db.user.findUnique({ where: { email: normalizedEmail } });
+      const collision = await db.user.findUnique({
+        where: { email: normalizedEmail },
+        select: { id: true },
+      });
       if (collision && collision.id !== userId) {
         throw new Error("Another account already uses this email address.");
       }
@@ -989,7 +1024,10 @@ export async function setUserTemporaryPassword(
     throw new Error("Temporary password must be at least 8 characters long.");
   }
 
-  const user = await db.user.findUnique({ where: { id: userId } });
+  const user = await db.user.findUnique({
+    where: { id: userId },
+    select: { id: true, email: true },
+  });
   if (!user) throw new Error("User not found");
 
   const hashedPassword = await bcrypt.hash(temporaryPassword, 10);
@@ -1055,7 +1093,10 @@ export async function generatePasswordResetToken(
   admin: { adminId: string; adminEmail: string },
   db: DbClient = prisma
 ) {
-  const user = await db.user.findUnique({ where: { id: userId } });
+  const user = await db.user.findUnique({
+    where: { id: userId },
+    select: { id: true, email: true },
+  });
   if (!user) throw new Error("User not found");
 
   // 1. Generate 256 bits of cryptographic entropy
@@ -1131,10 +1172,33 @@ export async function redeemPasswordResetToken(
 
   const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
 
-  const record = await db.passwordResetToken.findUnique({
-    where: { tokenHash },
-    include: { user: true },
-  });
+  let record;
+  try {
+    record = await db.passwordResetToken.findUnique({
+      where: { tokenHash },
+      include: {
+        user: {
+          select: { id: true, email: true, status: true },
+        },
+      },
+    });
+  } catch (colErr) {
+    if (isMissingTableOrColumnError(colErr)) {
+      record = await db.passwordResetToken.findUnique({
+        where: { tokenHash },
+        include: {
+          user: {
+            select: { id: true, email: true },
+          },
+        },
+      });
+      if (record?.user) {
+        record.user.status = "active";
+      }
+    } else {
+      throw colErr;
+    }
+  }
 
   if (!record || record.usedAt !== null) {
     throw new Error("Password reset token is invalid or has already been used.");
@@ -1144,7 +1208,7 @@ export async function redeemPasswordResetToken(
     throw new Error("Password reset token has expired.");
   }
 
-  if (!record.user || record.user.status !== "active") {
+  if (!record.user || (record.user.status ?? "active") !== "active") {
     throw new Error("Cannot reset password for inactive or suspended user account.");
   }
 
@@ -1787,6 +1851,8 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
       billingRes,
       historyRes,
       auditRes,
+      automationStatsRes,
+      mediaQuotaRes,
     ] = await Promise.all([
       orgId
         ? Promise.all([
@@ -1796,6 +1862,8 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
               .count({
                 where: {
                   organizationId: orgId,
+                  direction: "outbound",
+                  status: { in: ["sent", "delivered", "read"] },
                   timestamp: { gte: getMonthStart() },
                 },
               })
@@ -1850,6 +1918,36 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
             })
             .catch(() => [])
         : Promise.resolve([]),
+      orgId
+        ? Promise.all([
+            db?.automation?.count
+              ? db.automation.count({ where: { organizationId: orgId } }).catch(() => 0)
+              : Promise.resolve(0),
+            db?.automation?.count
+              ? db.automation.count({ where: { organizationId: orgId, status: "active" } }).catch(() => 0)
+              : Promise.resolve(0),
+            db?.automationExecution?.count
+              ? db.automationExecution.count({ where: { organizationId: orgId } }).catch(() => 0)
+              : Promise.resolve(0),
+          ])
+        : Promise.resolve([0, 0, 0] as const),
+      orgId
+        ? getOrganizationStorageQuota(orgId, db).catch(() => ({
+            usedBytes: 0,
+            limitBytes: 250 * 1024 * 1024,
+            remainingBytes: 250 * 1024 * 1024,
+            percentageUsed: 0,
+            assetCount: 0,
+            planTier: user.organization?.planTier || "trial",
+          }))
+        : Promise.resolve({
+            usedBytes: 0,
+            limitBytes: 0,
+            remainingBytes: 0,
+            percentageUsed: 0,
+            assetCount: 0,
+            planTier: "trial",
+          }),
     ]);
 
     contactCount = countsRes[0];
@@ -1859,6 +1957,12 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
     billingRow = billingRes;
     subscriptionHistory = historyRes;
     recentAuditLogs = auditRes;
+    const automationUsage = {
+      totalWorkflows: automationStatsRes[0],
+      activeWorkflows: automationStatsRes[1],
+      totalExecutions: automationStatsRes[2],
+    };
+    const mediaStorage = mediaQuotaRes;
 
     const orgPlan = user.organization?.planTier || "starter";
     const monthlyLimit = user.organization?.monthlyLimit ?? (PLAN_LIMITS[orgPlan] || 5000);
@@ -1905,6 +2009,8 @@ export async function getCustomerDetails(userId: string, db: DbClient = prisma) 
         remaining: Math.max(0, monthlyLimit - monthMessages),
         percentageUsed: monthlyLimit > 0 ? Math.min(100, Math.round((monthMessages / monthlyLimit) * 100)) : 0,
       },
+      automations: automationUsage,
+      mediaStorage,
       whatsapp: whatsapp
         ? {
             ...whatsapp,

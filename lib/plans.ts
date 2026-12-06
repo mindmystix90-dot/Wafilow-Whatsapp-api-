@@ -572,7 +572,7 @@ export async function getOrganizationBillingSummary(
   const monthStart = getMonthStart();
   const resetDate = getNextResetDate().toISOString();
 
-  const [org, trialEval, catalogRes, outboundMessagesThisMonth, whatsappAccounts, teamMembers, history] =
+  const [org, trialEval, catalogRes, whatsappAccounts, teamMembers, history] =
     await Promise.all([
       db.organization
         .findUnique({
@@ -592,22 +592,13 @@ export async function getOrganizationBillingSummary(
               select: { id: true, name: true },
             });
             return base
-              ? { ...base, status: "active", planTier: "starter", monthlyLimit: null }
+              ? { ...base, status: "active", planTier: "trial", monthlyLimit: 1000 }
               : null;
           }
           throw err;
         }),
       evaluateAndSyncTrialStatus(organizationId, db, now),
       listSubscriptionPlans({ includeInactive: false }, db),
-      db.message
-        .count({
-          where: {
-            organizationId,
-            direction: "outbound",
-            timestamp: { gte: monthStart },
-          },
-        })
-        .catch(() => 0),
       db?.whatsAppConnection?.count
         ? db.whatsAppConnection
             .count({ where: { organizationId, status: "connected" } })
@@ -619,15 +610,60 @@ export async function getOrganizationBillingSummary(
 
   if (!org) return null;
 
-  const planSlug = (org.planTier || "starter").toLowerCase();
+  const billingRow = trialEval.billing;
+  const trialStart =
+    trialEval.state.isTrialing && billingRow?.trialStartedAt
+      ? new Date(billingRow.trialStartedAt as string | Date)
+      : null;
+  const countWindowStart =
+    trialStart && !Number.isNaN(trialStart.getTime()) ? trialStart : monthStart;
+
+  const outboundMessagesThisMonth = await db.message
+    .count({
+      where: {
+        organizationId,
+        direction: "outbound",
+        status: { in: ["sent", "delivered", "read"] },
+        timestamp: { gte: countWindowStart },
+      },
+    })
+    .catch(() => 0);
+
+  const planSlug = (org.planTier || (trialEval.state.isTrialing ? "trial" : "starter")).toLowerCase();
+  const trialPlanFallback = {
+    id: "default-trial",
+    slug: "trial",
+    name: "Free Trial",
+    description:
+      "7-day free trial with 1,000 outbound WhatsApp messages included. No payment required and no automatic charges.",
+    currency: DEFAULT_PLATFORM_CURRENCY,
+    monthlyPricePaise: 0,
+    annualPricePaise: 0,
+    messageLimit: 1000,
+    whatsappAccountLimit: 1,
+    teamMemberLimit: 3,
+    features: [
+      "7-day full workspace access",
+      "1,000 outbound WhatsApp messages included",
+      "1 WhatsApp Business number",
+      "Visual automation builder & Media Library",
+      "No credit card required · no auto-charge",
+    ],
+    isActive: true,
+    isPopular: false,
+    sortOrder: 0,
+  };
+
   const matchedPlan =
-    catalogRes.plans.find((p) => p.slug === planSlug) ||
-    fallbackDefaultPlans().find((p) => p.slug === planSlug) ||
-    fallbackDefaultPlans()[0];
+    planSlug === "trial"
+      ? trialPlanFallback
+      : catalogRes.plans.find((p) => p.slug === planSlug) ||
+        fallbackDefaultPlans().find((p) => p.slug === planSlug) ||
+        fallbackDefaultPlans()[0];
 
   const monthlyMessagesLimit =
-    org.monthlyLimit ?? matchedPlan.messageLimit ?? PLAN_LIMITS[planSlug] ?? 5000;
-  const billingRow = trialEval.billing;
+    org.monthlyLimit ??
+    (planSlug === "trial" ? 1000 : matchedPlan.messageLimit ?? PLAN_LIMITS[planSlug] ?? 5000);
   const billingCurrency = normalizeCurrency(
     (billingRow?.currency as string | undefined) || matchedPlan.currency,
     DEFAULT_PLATFORM_CURRENCY
@@ -660,7 +696,7 @@ export async function getOrganizationBillingSummary(
           : 0,
       whatsappAccounts,
       teamMembers,
-      resetDate,
+      resetDate: trialEval.state.isTrialing && trialEval.state.endsAt ? trialEval.state.endsAt : resetDate,
     },
     trial: trialEval.state,
     billing: {

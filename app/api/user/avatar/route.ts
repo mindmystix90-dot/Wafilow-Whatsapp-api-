@@ -131,6 +131,7 @@ export async function POST(req: NextRequest) {
     await prisma.user.update({
       where: { id: userId },
       data: { image: uploadResult.url },
+      select: { id: true },
     });
 
     // 5. Safely clean up previous avatar only after new upload succeeds
@@ -174,6 +175,7 @@ export async function DELETE() {
     await prisma.user.update({
       where: { id: userId },
       data: { image: null },
+      select: { id: true },
     });
 
     return NextResponse.json({

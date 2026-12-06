@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   normalizePhoneNumber,
   sendWhatsAppMessage,
+  uploadMediaToWhatsApp,
   getWhatsAppConnection,
   validateEnvironment,
   WhatsAppEnvironment,
@@ -10,8 +11,42 @@ import {
 import { prisma } from "@/lib/prisma";
 import { requireActiveUserSession, handleAuthError } from "@/lib/admin-auth";
 import { evaluateReleaseGate } from "@/lib/release-gate";
+import { isMissingTableOrColumnError } from "@/lib/db-errors";
+import {
+  readPrivateMediaObject,
+  validateMediaUpload,
+  getMediaStorageHealth,
+  getOrganizationStorageQuota,
+  buildTenantStorageKey,
+  uploadPrivateMediaObject,
+  sanitizeMediaFileName,
+  MediaCategory,
+} from "@/lib/media-storage";
 
 export const dynamic = "force-dynamic";
+
+type OutboundMessageType = "text" | "template" | "image" | "audio" | "video" | "document";
+
+function isMediaMessageType(t: string): t is MediaCategory {
+  return t === "image" || t === "audio" || t === "video" || t === "document";
+}
+
+function buildMessageMediaPreviewUrl(m: {
+  mediaAssetId?: string | null;
+  mediaId?: string | null;
+  mediaUrl?: string | null;
+}): string | null {
+  if (m.mediaAssetId) {
+    return `/api/media/${encodeURIComponent(m.mediaAssetId)}/content`;
+  }
+  if (m.mediaId) {
+    return `/api/whatsapp/media/${encodeURIComponent(m.mediaId)}`;
+  }
+  if (m.mediaUrl && m.mediaUrl.startsWith("/api/")) {
+    return m.mediaUrl;
+  }
+  return null;
+}
 
 /**
  * GET /api/whatsapp/messages
@@ -56,14 +91,71 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const messages = await prisma.message.findMany({
-      where: {
-        contactId,
-        organizationId: orgId,
-        environment,
-      },
-      orderBy: { timestamp: "asc" },
-    });
+    type MsgRow = {
+      id: string;
+      wamId: string | null;
+      direction: string;
+      content: string;
+      type: string;
+      status: string;
+      errorMessage: string | null;
+      timestamp: Date;
+      environment: string;
+      mediaAssetId?: string | null;
+      mediaId?: string | null;
+      mediaUrl?: string | null;
+      mediaMimeType?: string | null;
+      mediaFileName?: string | null;
+    };
+
+    let messages: MsgRow[];
+    try {
+      messages = await prisma.message.findMany({
+        where: {
+          contactId,
+          organizationId: orgId,
+          environment,
+        },
+        orderBy: { timestamp: "asc" },
+        select: {
+          id: true,
+          wamId: true,
+          direction: true,
+          content: true,
+          type: true,
+          status: true,
+          errorMessage: true,
+          timestamp: true,
+          environment: true,
+          mediaAssetId: true,
+          mediaId: true,
+          mediaUrl: true,
+          mediaMimeType: true,
+          mediaFileName: true,
+        },
+      });
+    } catch (err) {
+      if (!isMissingTableOrColumnError(err)) throw err;
+      messages = await prisma.message.findMany({
+        where: {
+          contactId,
+          organizationId: orgId,
+          environment,
+        },
+        orderBy: { timestamp: "asc" },
+        select: {
+          id: true,
+          wamId: true,
+          direction: true,
+          content: true,
+          type: true,
+          status: true,
+          errorMessage: true,
+          timestamp: true,
+          environment: true,
+        },
+      });
+    }
 
     // Find the latest INBOUND customer message to strictly compute the 24h service window
     const lastInbound = await prisma.message.findFirst({
@@ -98,6 +190,8 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      const mediaPreviewUrl = buildMessageMediaPreviewUrl(m);
+
       return {
         id: m.id,
         wamId: m.wamId,
@@ -111,6 +205,11 @@ export async function GET(req: NextRequest) {
         errorCode,
         errorType,
         environment: m.environment,
+        mediaAssetId: m.mediaAssetId ?? null,
+        mediaId: m.mediaId ?? null,
+        mediaMimeType: m.mediaMimeType ?? null,
+        mediaFileName: m.mediaFileName ?? null,
+        mediaPreviewUrl,
       };
     });
 
@@ -125,11 +224,65 @@ export async function GET(req: NextRequest) {
   }
 }
 
+async function createMessageWithMediaFallback(data: {
+  contactId: string;
+  organizationId: string;
+  environment: string;
+  wamId?: string;
+  direction: "inbound" | "outbound";
+  content: string;
+  type: string;
+  status: string;
+  errorMessage?: string;
+  mediaAssetId?: string | null;
+  mediaId?: string | null;
+  mediaUrl?: string | null;
+  mediaMimeType?: string | null;
+  mediaFileName?: string | null;
+}) {
+  try {
+    return await prisma.message.create({
+      data: {
+        contactId: data.contactId,
+        organizationId: data.organizationId,
+        environment: data.environment,
+        ...(data.wamId ? { wamId: data.wamId } : {}),
+        direction: data.direction,
+        content: data.content,
+        type: data.type,
+        status: data.status,
+        ...(data.errorMessage ? { errorMessage: data.errorMessage } : {}),
+        ...(data.mediaAssetId ? { mediaAssetId: data.mediaAssetId } : {}),
+        ...(data.mediaId ? { mediaId: data.mediaId } : {}),
+        ...(data.mediaUrl ? { mediaUrl: data.mediaUrl } : {}),
+        ...(data.mediaMimeType ? { mediaMimeType: data.mediaMimeType } : {}),
+        ...(data.mediaFileName ? { mediaFileName: data.mediaFileName } : {}),
+      },
+    });
+  } catch (err) {
+    if (!isMissingTableOrColumnError(err)) throw err;
+    return prisma.message.create({
+      data: {
+        contactId: data.contactId,
+        organizationId: data.organizationId,
+        environment: data.environment,
+        ...(data.wamId ? { wamId: data.wamId } : {}),
+        direction: data.direction,
+        content: data.content,
+        type: data.type,
+        status: data.status,
+        ...(data.errorMessage ? { errorMessage: data.errorMessage } : {}),
+      },
+    });
+  }
+}
+
 /**
  * POST /api/whatsapp/messages
- * Sends a real message (text or approved template) through Meta Cloud API v24.0.
- * Strictly calculates 24-hour customer window using latest INBOUND message.
- * Blocks free-form text when window is closed, requiring approved templates.
+ * Sends a real message (text, template, image, audio, video, or document) via WhatsApp Cloud API.
+ * Supports JSON payloads (including `mediaAssetId` from the tenant's Media Library)
+ * as well as multipart/form-data direct media uploads from the Live Inbox.
+ * Strictly marks `sent` ONLY after Meta confirms acceptance (`messages[0].id`).
  */
 export async function POST(req: NextRequest) {
   try {
@@ -154,15 +307,43 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json().catch(() => ({}));
-    const {
-      contactId,
-      text,
-      to,
-      type = "text",
-      template,
-      environment: rawEnv = "production",
-    } = body;
+    const contentTypeHeader = req.headers.get("content-type") || "";
+    let contactId: string | undefined;
+    let text = "";
+    let to: string | undefined;
+    let rawType = "text";
+    let template: { name: string; language?: { code: string }; components?: unknown[] } | undefined;
+    let rawEnv = "production";
+    let mediaAssetId: string | undefined;
+    let uploadedFile: File | null = null;
+    let saveToLibrary = true;
+
+    if (contentTypeHeader.includes("multipart/form-data")) {
+      const formData = await req.formData();
+      contactId = String(formData.get("contactId") || "").trim() || undefined;
+      to = String(formData.get("to") || "").trim() || undefined;
+      text = String(formData.get("caption") || formData.get("text") || "").trim();
+      rawType = String(formData.get("type") || "").trim().toLowerCase();
+      rawEnv = String(formData.get("environment") || "production").trim();
+      saveToLibrary = String(formData.get("saveToLibrary") ?? "true") !== "false";
+      const fileField = formData.get("file");
+      if (fileField instanceof File) {
+        uploadedFile = fileField;
+      }
+    } else {
+      const body = await req.json().catch(() => ({}));
+      contactId = typeof body.contactId === "string" ? body.contactId.trim() : undefined;
+      to = typeof body.to === "string" ? body.to.trim() : undefined;
+      text = typeof body.caption === "string"
+        ? body.caption
+        : typeof body.text === "string"
+        ? body.text
+        : "";
+      rawType = typeof body.type === "string" ? body.type.trim().toLowerCase() : "text";
+      template = body.template;
+      rawEnv = typeof body.environment === "string" ? body.environment : "production";
+      mediaAssetId = typeof body.mediaAssetId === "string" ? body.mediaAssetId.trim() : undefined;
+    }
 
     let environment: WhatsAppEnvironment;
     try {
@@ -174,13 +355,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (type === "text" && (!text || !text.trim())) {
-      return NextResponse.json(
-        { success: false, error: "Message text cannot be empty." },
-        { status: 400 }
-      );
-    }
-
+    // Resolve Contact with strict tenant ownership check
     let contact = null;
     if (contactId) {
       contact = await prisma.contact.findUnique({
@@ -194,7 +369,6 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      // Verify ownership BEFORE mutating to prevent cross-tenant contact hijacking
       const existingByPhone = await prisma.contact.findUnique({
         where: { phoneNumber: norm.digits },
       });
@@ -250,11 +424,145 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           success: false,
-          error: `Your ${environment.toUpperCase()} WhatsApp Business account is not connected yet. Please configure credentials in Settings.`,
+          error: `Your ${environment.toUpperCase()} WhatsApp Business account is not connected yet. Please connect WhatsApp in Settings.`,
           environment,
         },
         { status: 400 }
       );
+    }
+
+    // Determine and validate message type + media inputs
+    let resolvedType: OutboundMessageType = "text";
+    let resolvedMediaBuffer: Buffer | null = null;
+    let resolvedMediaMimeType: string | null = null;
+    let resolvedMediaFileName: string | null = null;
+    let resolvedMediaAssetId: string | null = null;
+
+    if (uploadedFile) {
+      const arrayBuf = await uploadedFile.arrayBuffer();
+      const buffer = Buffer.from(arrayBuf);
+      const validation = validateMediaUpload({
+        fileName: uploadedFile.name || "attachment",
+        mimeType: uploadedFile.type || "application/octet-stream",
+        fileSize: buffer.length,
+        buffer,
+      });
+
+      if (!validation.valid || !validation.mediaType || !validation.normalizedMime || !validation.sanitizedFileName) {
+        return NextResponse.json(
+          { success: false, error: validation.error || "Unsupported or invalid media file." },
+          { status: 400 }
+        );
+      }
+
+      resolvedType = validation.mediaType;
+      resolvedMediaBuffer = buffer;
+      resolvedMediaMimeType = validation.normalizedMime;
+      resolvedMediaFileName = validation.sanitizedFileName;
+
+      // Persist to tenant's private Media Library if object storage is configured and within quota
+      if (saveToLibrary) {
+        const storageHealth = getMediaStorageHealth();
+        if (storageHealth.configured) {
+          try {
+            const usage = await getOrganizationStorageQuota(sessionOrgId);
+            if (usage.usedBytes + buffer.length <= usage.limitBytes) {
+              const storageKey = buildTenantStorageKey(
+                sessionOrgId,
+                validation.extension || "bin"
+              );
+              const stored = await uploadPrivateMediaObject({
+                organizationId: sessionOrgId,
+                storageKey,
+                buffer,
+                mimeType: validation.normalizedMime,
+              });
+              const createdAsset = await prisma.mediaAsset.create({
+                data: {
+                  organizationId: sessionOrgId,
+                  uploadedByUserId: sessionUser.userId,
+                  fileName: validation.sanitizedFileName,
+                  mimeType: validation.normalizedMime,
+                  mediaType: validation.mediaType,
+                  fileSize: buffer.length,
+                  folder: "Inbox Uploads",
+                  storageProvider: stored.provider,
+                  storageKey: stored.storageKey,
+                },
+                select: { id: true },
+              });
+              resolvedMediaAssetId = createdAsset.id;
+            }
+          } catch (persistErr) {
+            if (!isMissingTableOrColumnError(persistErr)) {
+              console.warn("[WhatsApp Media] Could not archive direct inbox upload to Media Library:", persistErr);
+            }
+          }
+        }
+      }
+    } else if (mediaAssetId) {
+      let asset = null;
+      try {
+        asset = await prisma.mediaAsset.findFirst({
+          where: { id: mediaAssetId, organizationId: sessionOrgId },
+        });
+      } catch (err) {
+        if (isMissingTableOrColumnError(err)) {
+          return NextResponse.json(
+            { success: false, error: "Media Library requires the latest database migration." },
+            { status: 503 }
+          );
+        }
+        throw err;
+      }
+
+      if (!asset) {
+        return NextResponse.json(
+          { success: false, error: "Selected media file was not found in your Media Library." },
+          { status: 404 }
+        );
+      }
+
+      if (!isMediaMessageType(asset.mediaType)) {
+        return NextResponse.json(
+          { success: false, error: `Unsupported media category: ${asset.mediaType}` },
+          { status: 400 }
+        );
+      }
+
+      try {
+        resolvedMediaBuffer = await readPrivateMediaObject({
+          organizationId: sessionOrgId,
+          storageKey: asset.storageKey,
+          storageProvider: asset.storageProvider,
+        });
+      } catch (readErr) {
+        console.error("[WhatsApp Media] Private storage read failed:", readErr);
+        return NextResponse.json(
+          { success: false, error: "Could not read this media file from private storage. Please re-upload it." },
+          { status: 502 }
+        );
+      }
+
+      resolvedType = asset.mediaType;
+      resolvedMediaMimeType = asset.mimeType;
+      resolvedMediaFileName = sanitizeMediaFileName(asset.fileName);
+      resolvedMediaAssetId = asset.id;
+    } else if (rawType === "template") {
+      resolvedType = "template";
+    } else if (isMediaMessageType(rawType)) {
+      return NextResponse.json(
+        { success: false, error: `Please attach a file or choose an item from your Media Library to send a ${rawType} message.` },
+        { status: 400 }
+      );
+    } else {
+      resolvedType = "text";
+      if (!text || !text.trim()) {
+        return NextResponse.json(
+          { success: false, error: "Message text cannot be empty." },
+          { status: 400 }
+        );
+      }
     }
 
     // Strictly calculate the 24-hour customer window using the latest INBOUND customer message
@@ -270,13 +578,14 @@ export async function POST(req: NextRequest) {
 
     const windowStatus = calculateCustomerWindow(lastInbound?.timestamp);
 
-    // BLOCK free-form text messages when the 24-hour window is closed!
-    if (type === "text" && !windowStatus.isOpen) {
+    // BLOCK non-template messages when the 24-hour customer service window is closed
+    if (resolvedType !== "template" && !windowStatus.isOpen) {
       return NextResponse.json(
         {
           success: false,
           environment,
-          error: "Meta Error (Code 131047): The 24-hour customer service window has expired (more than 24 hours have passed since customer last replied). Outside this window, Meta requires sending an approved Template message (e.g. hello_world) to re-engage with this customer.",
+          error:
+            "The 24-hour customer service window has expired since the customer last replied. Send an approved Template message to re-engage this customer.",
           errorCode: 131047,
           errorType: "window_closed",
           isWindowOpen: false,
@@ -287,37 +596,81 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const contentToPersist =
-      type === "template"
-        ? (text && text.trim()) || `Template: ${template?.name || "hello_world"}`
-        : text.trim();
+    // Upload media binary to WhatsApp Cloud API `/media` when sending image/audio/video/document
+    let uploadedWhatsAppMediaId: string | null = null;
+    if (isMediaMessageType(resolvedType) && resolvedMediaBuffer && resolvedMediaMimeType) {
+      const uploadRes = await uploadMediaToWhatsApp({
+        organizationId: sessionOrgId,
+        environment,
+        buffer: resolvedMediaBuffer,
+        mimeType: resolvedMediaMimeType,
+        fileName: resolvedMediaFileName || `media.${resolvedType}`,
+      });
 
-    // Call Meta Cloud API v24.0 strictly with requested environment & type
+      if (!uploadRes.success || !uploadRes.mediaId) {
+        return NextResponse.json(
+          {
+            success: false,
+            environment,
+            error: uploadRes.error || "Failed to upload media file to WhatsApp.",
+            errorCode: uploadRes.errorCode,
+          },
+          { status: 400 }
+        );
+      }
+      uploadedWhatsAppMediaId = uploadRes.mediaId;
+    }
+
+    const caption = text.trim();
+    const contentToPersist =
+      resolvedType === "template"
+        ? caption || `Template: ${template?.name || "hello_world"}`
+        : isMediaMessageType(resolvedType)
+        ? caption ||
+          (resolvedType === "document"
+            ? resolvedMediaFileName || "[Document]"
+            : resolvedType === "audio"
+            ? resolvedMediaFileName || "[Audio message]"
+            : resolvedType === "video"
+            ? resolvedMediaFileName || "[Video]"
+            : resolvedMediaFileName || "[Image]")
+        : caption;
+
+    // Send via WhatsApp Cloud API (atomically enforces 7-day trial & 1,000-message quota inside sendWhatsAppMessage)
     const sendResult = await sendWhatsAppMessage({
       to: contact.phoneNumber,
-      type: type === "template" ? "template" : "text",
-      text: type === "text" ? text.trim() : undefined,
+      type: resolvedType,
+      text: resolvedType === "text" ? caption : undefined,
       template:
-        type === "template"
+        resolvedType === "template"
           ? template || { name: "hello_world", language: { code: "en_US" } }
           : undefined,
+      media: isMediaMessageType(resolvedType)
+        ? {
+            id: uploadedWhatsAppMediaId || undefined,
+            caption: resolvedType === "audio" ? undefined : caption || undefined,
+            filename: resolvedType === "document" ? resolvedMediaFileName || undefined : undefined,
+          }
+        : undefined,
       organizationId: sessionOrgId,
       environment,
     });
 
-    if (!sendResult.success) {
-      // Record failed outbound attempt in DB with environment tag
-      const failedMsg = await prisma.message.create({
-        data: {
-          contactId: contact.id,
-          organizationId: sessionOrgId,
-          environment,
-          direction: "outbound",
-          content: contentToPersist,
-          type: type === "template" ? "template" : "text",
-          status: "failed",
-          errorMessage: sendResult.error,
-        },
+    if (!sendResult.success || !sendResult.messageId) {
+      // Failed sends are recorded with status: "failed" and NEVER counted toward message quota
+      const failedMsg = await createMessageWithMediaFallback({
+        contactId: contact.id,
+        organizationId: sessionOrgId,
+        environment,
+        direction: "outbound",
+        content: contentToPersist,
+        type: resolvedType,
+        status: "failed",
+        errorMessage: sendResult.error || "WhatsApp did not confirm message delivery.",
+        mediaAssetId: resolvedMediaAssetId,
+        mediaId: uploadedWhatsAppMediaId,
+        mediaMimeType: resolvedMediaMimeType,
+        mediaFileName: resolvedMediaFileName,
       });
 
       const errorStatusCode =
@@ -333,11 +686,10 @@ export async function POST(req: NextRequest) {
         {
           success: false,
           environment,
-          error: sendResult.error,
+          error: sendResult.error || "Message failed to send.",
           errorCode: sendResult.errorCode,
           errorType: sendResult.errorType,
           fbtraceId: sendResult.fbtraceId,
-          metaError: sendResult.rawMetaError,
           failedMessage: {
             id: failedMsg.id,
             sender: "agent",
@@ -349,24 +701,34 @@ export async function POST(req: NextRequest) {
             errorType: sendResult.errorType,
             time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
             environment,
+            mediaAssetId: resolvedMediaAssetId,
+            mediaId: uploadedWhatsAppMediaId,
+            mediaMimeType: resolvedMediaMimeType,
+            mediaFileName: resolvedMediaFileName,
+            mediaPreviewUrl: buildMessageMediaPreviewUrl({
+              mediaAssetId: resolvedMediaAssetId,
+              mediaId: uploadedWhatsAppMediaId,
+            }),
           },
         },
         { status: errorStatusCode }
       );
     }
 
-    // Meta accepted message: save with returned Meta message ID (wamId)
-    const savedMsg = await prisma.message.create({
-      data: {
-        contactId: contact.id,
-        organizationId: sessionOrgId,
-        environment,
-        wamId: sendResult.messageId,
-        direction: "outbound",
-        content: contentToPersist,
-        type: type === "template" ? "template" : "text",
-        status: "sent",
-      },
+    // Meta confirmed acceptance (`messages[0].id`) — persist as `sent`
+    const savedMsg = await createMessageWithMediaFallback({
+      contactId: contact.id,
+      organizationId: sessionOrgId,
+      environment,
+      wamId: sendResult.messageId,
+      direction: "outbound",
+      content: contentToPersist,
+      type: resolvedType,
+      status: "sent",
+      mediaAssetId: resolvedMediaAssetId,
+      mediaId: uploadedWhatsAppMediaId,
+      mediaMimeType: resolvedMediaMimeType,
+      mediaFileName: resolvedMediaFileName,
     });
 
     await prisma.contact.update({
@@ -374,10 +736,8 @@ export async function POST(req: NextRequest) {
       data: { updatedAt: new Date(), environment },
     });
 
-    // Keep Conversation record in sync
-    const orgId = sessionOrgId;
     const existingConv = await prisma.conversation.findFirst({
-      where: { contactId: contact.id, organizationId: orgId, environment },
+      where: { contactId: contact.id, organizationId: sessionOrgId, environment },
     });
 
     if (existingConv) {
@@ -389,7 +749,7 @@ export async function POST(req: NextRequest) {
       await prisma.conversation.create({
         data: {
           contactId: contact.id,
-          organizationId: orgId,
+          organizationId: sessionOrgId,
           environment,
           lastMessageAt: new Date(),
           status: "open",
@@ -411,10 +771,17 @@ export async function POST(req: NextRequest) {
         time: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         timestamp: savedMsg.timestamp,
         environment,
+        mediaAssetId: resolvedMediaAssetId,
+        mediaId: uploadedWhatsAppMediaId,
+        mediaMimeType: resolvedMediaMimeType,
+        mediaFileName: resolvedMediaFileName,
+        mediaPreviewUrl: buildMessageMediaPreviewUrl({
+          mediaAssetId: resolvedMediaAssetId,
+          mediaId: uploadedWhatsAppMediaId,
+        }),
       },
     });
   } catch (error: unknown) {
     return handleAuthError(error);
   }
 }
-

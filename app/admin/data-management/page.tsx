@@ -117,6 +117,18 @@ interface CustomerFullRecord {
     remaining: number;
     percentageUsed: number;
   };
+  automations?: {
+    totalWorkflows: number;
+    activeWorkflows: number;
+    totalExecutions: number;
+  };
+  mediaStorage?: {
+    usedBytes: number;
+    limitBytes: number;
+    remainingBytes: number;
+    percentageUsed: number;
+    assetCount: number;
+  };
   whatsapp: {
     status: string;
     phoneNumberId: string | null;
@@ -791,6 +803,25 @@ export default function AdminDataManagementPage() {
                         : "Standard"}
                     </span>
                   </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Automations</span>
+                    <span className="font-medium text-slate-900">
+                      {selectedRecord.automations
+                        ? `${selectedRecord.automations.activeWorkflows} active / ${selectedRecord.automations.totalWorkflows} total · ${selectedRecord.automations.totalExecutions.toLocaleString("en-IN")} runs`
+                        : "0 workflows"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Media Storage</span>
+                    <span className="font-medium text-slate-900">
+                      {selectedRecord.mediaStorage
+                        ? `${(selectedRecord.mediaStorage.usedBytes / (1024 * 1024)).toFixed(1)} MB / ${(
+                            selectedRecord.mediaStorage.limitBytes /
+                            (1024 * 1024)
+                          ).toFixed(0)} MB (${selectedRecord.mediaStorage.assetCount} files · ${selectedRecord.mediaStorage.percentageUsed}%)`
+                        : "0 MB"}
+                    </span>
+                  </div>
                   {selectedRecord.whatsapp?.displayPhoneNumber && (
                     <div className="flex justify-between">
                       <span className="text-slate-500 flex items-center gap-1">
@@ -1044,6 +1075,7 @@ export default function AdminDataManagementPage() {
                     onChange={(e) => setEditOrgPlan(e.target.value)}
                     className="w-full px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900"
                   >
+                    <option value="trial">Free Trial (7-day / 1,000 msgs)</option>
                     <option value="free">Free</option>
                     <option value="starter">Starter</option>
                     <option value="growth">Growth</option>

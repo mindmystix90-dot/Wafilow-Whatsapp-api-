@@ -13,13 +13,36 @@ export async function GET() {
     const user = await requireActiveUserSession();
     const orgId = user.organizationId;
 
-    const [{ automations, schemaReady }, teamMembers] = await Promise.all([
+    const [{ automations, schemaReady }, teamMembers, mediaAssets] = await Promise.all([
       listOrganizationAutomations(orgId),
       prisma.user
         .findMany({
           where: { organizationId: orgId, status: "active" },
           select: { id: true, name: true, email: true, role: true },
           orderBy: { name: "asc" },
+        })
+        .catch(async () =>
+          prisma.user
+            .findMany({
+              where: { organizationId: orgId },
+              select: { id: true, name: true, email: true, role: true },
+              orderBy: { name: "asc" },
+            })
+            .catch(() => [])
+        ),
+      prisma.mediaAsset
+        .findMany({
+          where: { organizationId: orgId },
+          select: {
+            id: true,
+            fileName: true,
+            mediaType: true,
+            mimeType: true,
+            folder: true,
+            fileSize: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 100,
         })
         .catch(() => []),
     ]);
@@ -29,6 +52,7 @@ export async function GET() {
       schemaReady,
       automations,
       teamMembers,
+      mediaAssets,
     });
   } catch (error: unknown) {
     return handleAuthError(error);

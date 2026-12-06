@@ -271,15 +271,27 @@ export default function DashboardPage() {
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <span className="font-semibold text-slate-900 dark:text-white">
-                  {subscription.planName} Plan
+                  {subscription.planName}
+                  {subscription.planSlug === "trial" ? "" : " Plan"}
                 </span>
                 <span>·</span>
                 <span className="capitalize">{subscription.subscriptionStatus}</span>
+                {subscription.trial?.isTrialing && (
+                  <>
+                    <span>·</span>
+                    <span className="font-medium text-indigo-600 dark:text-indigo-400 tabular-nums">
+                      {subscription.remainingMessages.toLocaleString("en-IN")} messages remaining
+                    </span>
+                  </>
+                )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 {subscription.usedThisMonth.toLocaleString("en-IN")} of{" "}
-                {subscription.monthlyLimit.toLocaleString("en-IN")} monthly outbound messages used (
-                {subscription.percentageUsed}%)
+                {subscription.monthlyLimit.toLocaleString("en-IN")}{" "}
+                {subscription.trial?.isTrialing
+                  ? "free trial outbound messages used"
+                  : "monthly outbound messages used"}{" "}
+                ({subscription.percentageUsed}%) · Failed sends are never counted
               </p>
             </div>
             <div className="flex items-center gap-4 flex-1 max-w-md">
@@ -500,18 +512,36 @@ export default function DashboardPage() {
               </Link>
 
               <Link
-                href="/settings"
-                className="flex items-center justify-between p-3 rounded-xl border border-slate-200/70 dark:border-slate-800 hover:border-emerald-500/50 bg-slate-50/70 dark:bg-slate-900/60 transition-all group"
+                href="/automations"
+                className="flex items-center justify-between p-3 rounded-xl border border-slate-200/70 dark:border-slate-800 hover:border-violet-500/50 bg-slate-50/70 dark:bg-slate-900/60 transition-all group"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                  <div className="w-8 h-8 rounded-lg bg-violet-50 dark:bg-violet-950/60 text-violet-600 dark:text-violet-400 flex items-center justify-center">
                     <Send className="w-4 h-4" />
                   </div>
                   <div>
                     <div className="font-semibold text-xs text-slate-900 dark:text-white">
-                      Send Test WhatsApp Ping
+                      Visual Automations
                     </div>
-                    <div className="text-[11px] text-slate-500">Dispatch verified HSM template</div>
+                    <div className="text-[11px] text-slate-500">Build drag-and-drop reply workflows</div>
+                  </div>
+                </div>
+                <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-violet-600 transition-colors" />
+              </Link>
+
+              <Link
+                href="/media"
+                className="flex items-center justify-between p-3 rounded-xl border border-slate-200/70 dark:border-slate-800 hover:border-emerald-500/50 bg-slate-50/70 dark:bg-slate-900/60 transition-all group"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                    <CheckCircle2 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="font-semibold text-xs text-slate-900 dark:text-white">
+                      Private Media Library
+                    </div>
+                    <div className="text-[11px] text-slate-500">Manage images, audio, video &amp; PDFs</div>
                   </div>
                 </div>
                 <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 transition-colors" />

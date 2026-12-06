@@ -31,7 +31,7 @@ const SENSITIVE_FIELD_NAMES = new Set([
 ]);
 
 const PERMITTED_CUSTOMER_ROLES = new Set(["customer", "user", "admin"]);
-const PERMITTED_PLAN_TIERS = new Set(["free", "starter", "growth", "pro", "enterprise"]);
+const PERMITTED_PLAN_TIERS = new Set(["trial", "free", "starter", "growth", "pro", "enterprise"]);
 const PERMITTED_USER_EDIT_KEYS = new Set(["name", "email", "role", "status"]);
 const PERMITTED_ORG_EDIT_KEYS = new Set(["name", "status", "planTier", "monthlyLimit"]);
 
@@ -339,19 +339,41 @@ export async function getCustomerDeletionDependencies(
   userId: string,
   db: DbClient = prisma
 ): Promise<DeletionDependencyReport | null> {
-  const user = await db.user.findUnique({
-    where: { id: userId },
-    select: {
-      id: true,
-      email: true,
-      role: true,
-      status: true,
-      organizationId: true,
-      organization: {
-        select: { id: true, name: true },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let user: any;
+  try {
+    user = await db.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        role: true,
+        status: true,
+        organizationId: true,
+        organization: {
+          select: { id: true, name: true },
+        },
       },
-    },
-  });
+    });
+  } catch (colErr) {
+    if (isMissingTableOrColumnError(colErr)) {
+      user = await db.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          email: true,
+          role: true,
+          organizationId: true,
+          organization: {
+            select: { id: true, name: true },
+          },
+        },
+      });
+      if (user) user.status = "active";
+    } else {
+      throw colErr;
+    }
+  }
 
   if (!user) return null;
 
@@ -727,27 +749,58 @@ export async function updateCustomerAndOrganizationRecord(
     }
   }
 
-  const existing = await db.user.findUnique({
-    where: { id: userId },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      role: true,
-      status: true,
-      sessionVersion: true,
-      organizationId: true,
-      organization: {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let existing: any;
+  try {
+    existing = await db.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        status: true,
+        sessionVersion: true,
+        organizationId: true,
+        organization: {
+          select: {
+            id: true,
+            name: true,
+            status: true,
+            planTier: true,
+            monthlyLimit: true,
+          },
+        },
+      },
+    });
+  } catch (colErr) {
+    if (isMissingTableOrColumnError(colErr)) {
+      existing = await db.user.findUnique({
+        where: { id: userId },
         select: {
           id: true,
           name: true,
-          status: true,
-          planTier: true,
-          monthlyLimit: true,
+          email: true,
+          role: true,
+          organizationId: true,
+          organization: {
+            select: { id: true, name: true },
+          },
         },
-      },
-    },
-  });
+      });
+      if (existing) {
+        existing.status = "active";
+        existing.sessionVersion = 1;
+        if (existing.organization) {
+          existing.organization.status = "active";
+          existing.organization.planTier = "trial";
+          existing.organization.monthlyLimit = 1000;
+        }
+      }
+    } else {
+      throw colErr;
+    }
+  }
 
   if (!existing) {
     throw new Error("Customer not found.");

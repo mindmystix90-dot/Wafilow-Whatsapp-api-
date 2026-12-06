@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { decryptToken, encryptToken } from "@/lib/crypto";
-import { checkOrganizationQuota, acquireQuotaReservation } from "@/lib/quota";
+import { checkAndReserveQuota } from "@/lib/quota";
 import { getServerWhatsAppEnv } from "@/lib/env";
 
 export type WhatsAppEnvironment = "production" | "sandbox";
@@ -685,16 +685,23 @@ export async function sendWhatsAppMessage({
   type = "text",
   text,
   template,
+  media,
   organizationId,
   environment: envInput = "production",
 }: {
   to: string;
-  type?: "text" | "template";
+  type?: "text" | "template" | "image" | "audio" | "video" | "document";
   text?: string;
   template?: {
     name: string;
     language?: { code: string };
     components?: unknown[];
+  };
+  media?: {
+    id?: string;
+    link?: string;
+    caption?: string;
+    filename?: string;
   };
   organizationId?: string;
   environment?: string;
@@ -713,30 +720,12 @@ export async function sendWhatsAppMessage({
   if (!config.isConfigured) {
     return {
       success: false,
-      error: `Meta WhatsApp Cloud API credentials are not configured for ${environment.toUpperCase()} mode. Please enter Phone Number ID and Access Token in Settings.`,
+      error: `WhatsApp Cloud API credentials are not configured for ${environment.toUpperCase()} mode. Please connect WhatsApp in Settings.`,
       environment,
     };
   }
 
-  // Pre-dispatch organization active status and quota enforcement
-  let quotaReservation: { release: () => void } | null = null;
-  if (organizationId) {
-    const quotaResult = await checkOrganizationQuota(organizationId);
-    if (!quotaResult.allowed) {
-      return {
-        success: false,
-        error: quotaResult.error || "Message dispatch blocked by quota or organization policy.",
-        errorType:
-          quotaResult.reason === "QUOTA_EXCEEDED"
-            ? "quota_exceeded"
-            : quotaResult.reason === "TRIAL_EXPIRED"
-            ? "trial_expired"
-            : "suspended",
-        environment,
-      };
-    }
-  }
-
+  // Validate payload before claiming a quota reservation slot
   let payload: Record<string, unknown>;
   if (type === "template") {
     payload = {
@@ -751,6 +740,33 @@ export async function sendWhatsAppMessage({
         },
         ...(template?.components ? { components: template.components } : {}),
       },
+    };
+  } else if (type === "image" || type === "audio" || type === "video" || type === "document") {
+    if (!media?.id && !media?.link) {
+      return {
+        success: false,
+        error: `A valid WhatsApp media ID or signed URL is required to send a ${type} message.`,
+        environment,
+      };
+    }
+    const mediaPayload: Record<string, unknown> = {};
+    if (media.id) {
+      mediaPayload.id = media.id;
+    } else if (media.link) {
+      mediaPayload.link = media.link;
+    }
+    if ((type === "image" || type === "video" || type === "document") && media.caption?.trim()) {
+      mediaPayload.caption = media.caption.trim().slice(0, 1024);
+    }
+    if (type === "document" && media.filename?.trim()) {
+      mediaPayload.filename = media.filename.trim().slice(0, 240);
+    }
+    payload = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: norm.digits,
+      type,
+      [type]: mediaPayload,
     };
   } else {
     if (!text || !text.trim()) {
@@ -772,12 +788,28 @@ export async function sendWhatsAppMessage({
     };
   }
 
+  // Atomic pre-dispatch organization active status, trial expiry, and quota reservation
+  let quotaReservation: { release: () => void } | null = null;
+  if (organizationId) {
+    const quotaResult = await checkAndReserveQuota(organizationId, prisma, 1);
+    if (!quotaResult.allowed) {
+      return {
+        success: false,
+        error: quotaResult.error || "Message dispatch blocked by quota or organization policy.",
+        errorType:
+          quotaResult.reason === "QUOTA_EXCEEDED"
+            ? "quota_exceeded"
+            : quotaResult.reason === "TRIAL_EXPIRED"
+            ? "trial_expired"
+            : "suspended",
+        environment,
+      };
+    }
+    quotaReservation = quotaResult.reservation || null;
+  }
+
   const apiVersion = getServerWhatsAppEnv().apiVersion;
   const endpoint = `https://graph.facebook.com/${apiVersion}/${config.phoneNumberId}/messages`;
-
-  if (organizationId) {
-    quotaReservation = acquireQuotaReservation(organizationId);
-  }
 
   try {
     const response = await fetch(endpoint, {
@@ -884,6 +916,13 @@ export async function sendWhatsAppMessage({
     }
 
     const messageId = data.messages?.[0]?.id;
+    if (!messageId) {
+      return {
+        success: false,
+        error: "WhatsApp API did not return a confirmed message ID.",
+        environment,
+      };
+    }
     return {
       success: true,
       messageId,
@@ -899,6 +938,165 @@ export async function sendWhatsAppMessage({
     };
   } finally {
     quotaReservation?.release();
+  }
+}
+
+export interface UploadWhatsAppMediaResult {
+  success: boolean;
+  mediaId?: string;
+  error?: string;
+  errorCode?: number;
+}
+
+/**
+ * Uploads binary media to Meta WhatsApp Cloud API (`POST /{phoneNumberId}/media`)
+ * and returns the official `media_id` required for sending real image/audio/video/document messages.
+ */
+export async function uploadMediaToWhatsApp({
+  organizationId,
+  environment: envInput = "production",
+  buffer,
+  mimeType,
+  fileName,
+}: {
+  organizationId: string;
+  environment?: string;
+  buffer: Buffer;
+  mimeType: string;
+  fileName: string;
+}): Promise<UploadWhatsAppMediaResult> {
+  const environment = validateEnvironment(envInput);
+  const config = await getWhatsAppConnection(organizationId, environment);
+  if (!config.isConfigured || !config.phoneNumberId || !config.accessToken) {
+    return {
+      success: false,
+      error: `WhatsApp Cloud API credentials are not configured for ${environment.toUpperCase()} mode.`,
+    };
+  }
+
+  const apiVersion = getServerWhatsAppEnv().apiVersion;
+  const endpoint = `https://graph.facebook.com/${apiVersion}/${config.phoneNumberId}/media`;
+
+  try {
+    const formData = new FormData();
+    formData.append("messaging_product", "whatsapp");
+    formData.append("type", mimeType);
+    const uint8 = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    const blob = new Blob([uint8.slice()], { type: mimeType });
+    formData.append("file", blob, fileName);
+
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.accessToken}`,
+      },
+      body: formData,
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error || !data.id) {
+      const metaErr = data.error || {};
+      return {
+        success: false,
+        error: metaErr.message || `WhatsApp media upload failed (HTTP ${response.status}).`,
+        errorCode: typeof metaErr.code === "number" ? metaErr.code : undefined,
+      };
+    }
+
+    return {
+      success: true,
+      mediaId: String(data.id),
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : "Network error uploading media to WhatsApp.",
+    };
+  }
+}
+
+export interface DownloadWhatsAppMediaResult {
+  success: boolean;
+  buffer?: Buffer;
+  mimeType?: string;
+  fileSize?: number;
+  error?: string;
+}
+
+const MAX_INBOUND_MEDIA_BYTES = 25 * 1024 * 1024; // 25MB guard
+
+/**
+ * Resolves a Meta WhatsApp `media_id` via Graph API and downloads the private binary content
+ * strictly using the tenant's decrypted access token. Never leaks tokens.
+ */
+export async function downloadWhatsAppMedia({
+  organizationId,
+  environment: envInput = "production",
+  mediaId,
+}: {
+  organizationId: string;
+  environment?: string;
+  mediaId: string;
+}): Promise<DownloadWhatsAppMediaResult> {
+  const cleanMediaId = mediaId.trim();
+  if (!cleanMediaId || !/^[a-zA-Z0-9_-]{3,128}$/.test(cleanMediaId)) {
+    return { success: false, error: "Invalid WhatsApp media ID." };
+  }
+
+  const environment = validateEnvironment(envInput);
+  const config = await getWhatsAppConnection(organizationId, environment);
+  if (!config.isConfigured || !config.accessToken) {
+    return { success: false, error: "WhatsApp connection is not configured for this workspace." };
+  }
+
+  const apiVersion = getServerWhatsAppEnv().apiVersion;
+  try {
+    const metaRes = await fetch(`https://graph.facebook.com/${apiVersion}/${cleanMediaId}`, {
+      headers: { Authorization: `Bearer ${config.accessToken}` },
+    });
+    const metaJson = await metaRes.json().catch(() => ({}));
+    if (!metaRes.ok || !metaJson.url) {
+      return {
+        success: false,
+        error: metaJson?.error?.message || "Could not locate media on WhatsApp.",
+      };
+    }
+
+    const declaredSize = Number(metaJson.file_size || 0);
+    if (declaredSize > MAX_INBOUND_MEDIA_BYTES) {
+      return { success: false, error: "Inbound media exceeds the 25 MB safety limit." };
+    }
+
+    const binaryRes = await fetch(String(metaJson.url), {
+      headers: { Authorization: `Bearer ${config.accessToken}` },
+    });
+    if (!binaryRes.ok) {
+      return { success: false, error: `Failed to download media binary (HTTP ${binaryRes.status}).` };
+    }
+
+    const arrayBuf = await binaryRes.arrayBuffer();
+    if (arrayBuf.byteLength > MAX_INBOUND_MEDIA_BYTES) {
+      return { success: false, error: "Downloaded media exceeds the 25 MB safety limit." };
+    }
+
+    const buffer = Buffer.from(arrayBuf);
+    const mimeType =
+      String(metaJson.mime_type || binaryRes.headers.get("content-type") || "application/octet-stream")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+
+    return {
+      success: true,
+      buffer,
+      mimeType,
+      fileSize: buffer.length,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : "Error downloading inbound WhatsApp media.",
+    };
   }
 }
 

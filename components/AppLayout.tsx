@@ -22,6 +22,7 @@ import {
   User,
   AlertTriangle,
   CreditCard,
+  Image as ImageIcon,
 } from "lucide-react";
 
 interface AppLayoutProps {
@@ -49,6 +50,7 @@ const navItems: NavItem[] = [
   { href: "/templates", label: "Templates", icon: FileText, section: "core" },
   { href: "/campaigns", label: "Broadcasts", icon: Megaphone, section: "engagement" },
   { href: "/automations", label: "Automations", icon: Bot, section: "engagement" },
+  { href: "/media", label: "Media Library", icon: ImageIcon, section: "engagement" },
   { href: "/integrations", label: "Integrations", icon: Layers, section: "engagement" },
   { href: "/analytics", label: "Analytics", icon: BarChart3, section: "engagement" },
   { href: "/team", label: "Team", icon: UserCheck, section: "system" },

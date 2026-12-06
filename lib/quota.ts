@@ -27,7 +27,12 @@ export interface QuotaCheckResult {
   remaining: number;
 }
 
+export const TRIAL_MESSAGE_LIMIT = 1000;
+
+export const ACCEPTED_OUTBOUND_STATUSES = ["sent", "delivered", "read"] as const;
+
 export const PLAN_LIMITS: Record<string, number> = {
+  trial: TRIAL_MESSAGE_LIMIT,
   free: 1000,
   starter: 5000,
   growth: 25000,
@@ -53,6 +58,26 @@ export function getNextResetDate(): Date {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DbClient = any;
 
+/**
+ * Single authoritative server-side outbound message counter.
+ * Counts ONLY successfully accepted outbound WhatsApp messages (sent, delivered, read).
+ * Explicitly excludes failed sends, inbound messages, and duplicate retries.
+ */
+export async function countAcceptedOutboundMessages(
+  organizationId: string,
+  db: DbClient = prisma,
+  windowStart: Date = getMonthStart()
+): Promise<number> {
+  return db.message.count({
+    where: {
+      organizationId,
+      direction: "outbound",
+      status: { in: [...ACCEPTED_OUTBOUND_STATUSES] },
+      timestamp: { gte: windowStart },
+    },
+  });
+}
+
 interface InFlightReservation {
   id: string;
   count: number;
@@ -62,19 +87,13 @@ interface InFlightReservation {
 /**
  * Concurrency Architecture Note:
  * In-flight reservations are tracked in-process using an in-memory Map.
- * 
+ *
  * Scope & Limitations:
  * - Single-instance / Persistent environments (Node.js servers, dev, single containers):
  *   Guarantees strict atomic mutual exclusion against concurrent burst races.
  * - Distributed / Multi-Instance Serverless (e.g. Vercel Serverless Functions):
- *   Serverless functions run in isolated, ephemeral lambda instances without shared memory.
  *   Process-local reservations protect concurrent requests sharing the same warm container instance,
- *   while requests across different lambda instances rely on database row count checks.
- * - Launch Strategy:
- *   For initial launch, this process-local semaphore combined with authoritative PostgreSQL
- *   month-to-date count checks provides strong practical protection without adding external paid infrastructure (Redis).
- *   For high-scale multi-region distributed concurrency, a PostgreSQL transactional advisory lock
- *   (`pg_try_advisory_xact_lock`) or atomic row counter can be layered on without modifying architecture.
+ *   while requests across different instances rely on authoritative PostgreSQL count checks.
  */
 const inFlightReservations = new Map<string, InFlightReservation[]>();
 
@@ -97,7 +116,7 @@ export function getActiveInFlightCount(organizationId: string): number {
 
 /**
  * Acquires an in-flight quota reservation for an organization.
- * Prevents concurrent requests from bursting past monthly limits before DB writes commit.
+ * Prevents concurrent requests from bursting past trial or monthly limits before DB writes commit.
  */
 export function acquireQuotaReservation(
   organizationId: string,
@@ -140,7 +159,8 @@ export function clearInFlightReservations(organizationId?: string) {
 }
 
 /**
- * Atomically checks organization status, counts DB usage, and claims an in-flight reservation slot.
+ * Atomically checks organization status, trial expiration, counts accepted outbound DB usage,
+ * and claims an in-flight reservation slot.
  * Returns { allowed: true, reservation, ... } on success or { allowed: false, reason, ... } on failure.
  * The caller must call `reservation.release()` when processing completes.
  */
@@ -235,6 +255,9 @@ export async function checkAndReserveQuota(
     };
   }
 
+  let activeTrialStartedAt: Date | null = null;
+  let isActiveTrial = false;
+
   // Server-side trial / subscription expiration enforcement (never deletes customer data)
   if (db?.tenantBilling?.findUnique) {
     try {
@@ -284,6 +307,16 @@ export async function checkAndReserveQuota(
             remaining: 0,
           };
         }
+
+        if (trialState.isTrialing) {
+          isActiveTrial = true;
+          if (billing.trialStartedAt) {
+            const parsedStart = new Date(billing.trialStartedAt);
+            if (!Number.isNaN(parsedStart.getTime())) {
+              activeTrialStartedAt = parsedStart;
+            }
+          }
+        }
       }
     } catch (trialErr) {
       if (!isMissingTableOrColumnError(trialErr)) {
@@ -295,22 +328,21 @@ export async function checkAndReserveQuota(
     }
   }
 
-  const planTier = org.planTier || "starter";
-  const limit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
+  const planTier = (org.planTier || "trial").toLowerCase();
+  const limit =
+    org.monthlyLimit ??
+    (planTier === "trial" ? TRIAL_MESSAGE_LIMIT : PLAN_LIMITS[planTier] || 5000);
 
   // Synchronously claim a tentative reservation slot before async DB operations
   const reservation = acquireQuotaReservation(organizationId, count);
 
-  const monthStart = getMonthStart();
+  // Active trials count across the entire 7-day trial window (even across calendar month boundaries).
+  // Paid plans count within the current monthly billing window.
+  const countWindowStart = isActiveTrial && activeTrialStartedAt ? activeTrialStartedAt : getMonthStart();
+
   let dbUsed = 0;
   try {
-    dbUsed = await db.message.count({
-      where: {
-        organizationId,
-        direction: "outbound",
-        timestamp: { gte: monthStart },
-      },
-    });
+    dbUsed = await countAcceptedOutboundMessages(organizationId, db, countWindowStart);
   } catch (err) {
     reservation.release();
     console.error("[Quota Check] Failed to count outbound messages:", err instanceof Error ? err.message : "Unknown error");
@@ -332,7 +364,9 @@ export async function checkAndReserveQuota(
     return {
       allowed: false,
       reason: "QUOTA_EXCEEDED",
-      error: `Monthly message quota of ${limit.toLocaleString()} messages exceeded (${dbUsed.toLocaleString()} sent, ${inFlight} in-flight). Please upgrade your subscription plan or request a quota override from an administrator.`,
+      error: isActiveTrial
+        ? `Free trial message limit of ${limit.toLocaleString()} outbound messages reached (${dbUsed.toLocaleString()} sent). Upgrade your plan to continue sending WhatsApp messages.`
+        : `Monthly message quota of ${limit.toLocaleString()} messages exceeded (${dbUsed.toLocaleString()} sent, ${inFlight} in-flight). Please upgrade your subscription plan or request a quota override from an administrator.`,
       limit,
       used: effectiveUsed,
       remaining: 0,
@@ -369,7 +403,7 @@ export async function checkOrganizationQuota(
     reason: canSend ? undefined : "QUOTA_EXCEEDED",
     error: canSend
       ? undefined
-      : `Monthly message quota of ${result.limit.toLocaleString()} messages reached (${result.used.toLocaleString()} used or in-flight).`,
+      : `Outbound message quota of ${result.limit.toLocaleString()} messages reached (${result.used.toLocaleString()} used or in-flight).`,
     limit: result.limit,
     used: result.used,
     remaining: result.remaining,
@@ -489,6 +523,7 @@ export async function listAllQuotas(db: DbClient = prisma): Promise<QuotaInfo[]>
         by: ["organizationId"],
         where: {
           direction: "outbound",
+          status: { in: [...ACCEPTED_OUTBOUND_STATUSES] },
           timestamp: { gte: monthStart },
         },
         _count: { _all: true },
@@ -511,13 +546,7 @@ export async function listAllQuotas(db: DbClient = prisma): Promise<QuotaInfo[]>
     const counts = await Promise.all(
       orgs.map(async (org: { id: string }) => {
         try {
-          const c = await db.message.count({
-            where: {
-              organizationId: org.id,
-              direction: "outbound",
-              timestamp: { gte: monthStart },
-            },
-          });
+          const c = await countAcceptedOutboundMessages(org.id, db, monthStart);
           return [org.id, c] as const;
         } catch {
           return [org.id, 0] as const;
@@ -530,7 +559,7 @@ export async function listAllQuotas(db: DbClient = prisma): Promise<QuotaInfo[]>
   }
 
   return orgs.map((org: { id: string; name?: string | null; status: string; planTier?: string | null; monthlyLimit?: number | null }) => {
-    const planTier = org.planTier || "starter";
+    const planTier = (org.planTier || "trial").toLowerCase();
     const monthlyLimit = org.monthlyLimit ?? (PLAN_LIMITS[planTier] || 5000);
     const usedThisMonth = usageByOrg.get(org.id) ?? 0;
 

@@ -1,7 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { resolveOrganizationAndConnectionForWebhook, WhatsAppEnvironment } from "@/lib/whatsapp";
+import {
+  resolveOrganizationAndConnectionForWebhook,
+  downloadWhatsAppMedia,
+  WhatsAppEnvironment,
+} from "@/lib/whatsapp";
 import { dispatchAutomationEvent } from "@/lib/automation-engine";
+import { isMissingTableOrColumnError } from "@/lib/db-errors";
+import {
+  ALLOWED_MEDIA_SPECS,
+  buildTenantStorageKey,
+  getMediaStorageHealth,
+  getOrganizationStorageQuota,
+  sanitizeMediaFileName,
+  uploadPrivateMediaObject,
+} from "@/lib/media-storage";
 import crypto from "crypto";
 
 export function verifyMetaSignature(
@@ -88,8 +101,8 @@ interface MetaWebhookMessage {
   };
   image?: { id?: string; mime_type?: string; sha256?: string; caption?: string };
   audio?: { id?: string; mime_type?: string };
-  video?: { id?: string; caption?: string };
-  document?: { id?: string; filename?: string; mime_type?: string };
+  video?: { id?: string; mime_type?: string; caption?: string };
+  document?: { id?: string; filename?: string; mime_type?: string; caption?: string };
   history_context?: { status?: string };
 }
 
@@ -179,6 +192,115 @@ function extractMessageContent(msg: MetaWebhookMessage): string {
   return `[${msg.type || "WhatsApp message"}]`;
 }
 
+function extractMessageMediaMetadata(msg: MetaWebhookMessage): {
+  mediaId?: string;
+  mediaMimeType?: string;
+  mediaFileName?: string;
+} {
+  if (msg.type === "image" && msg.image?.id) {
+    return {
+      mediaId: msg.image.id,
+      mediaMimeType: msg.image.mime_type,
+      mediaFileName: `image-${msg.image.id.slice(-8)}.jpg`,
+    };
+  }
+  if (msg.type === "audio" && msg.audio?.id) {
+    return {
+      mediaId: msg.audio.id,
+      mediaMimeType: msg.audio.mime_type,
+      mediaFileName: `audio-${msg.audio.id.slice(-8)}.ogg`,
+    };
+  }
+  if (msg.type === "video" && msg.video?.id) {
+    return {
+      mediaId: msg.video.id,
+      mediaMimeType: msg.video.mime_type,
+      mediaFileName: `video-${msg.video.id.slice(-8)}.mp4`,
+    };
+  }
+  if (msg.type === "document" && msg.document?.id) {
+    return {
+      mediaId: msg.document.id,
+      mediaMimeType: msg.document.mime_type,
+      mediaFileName: msg.document.filename || `document-${msg.document.id.slice(-8)}`,
+    };
+  }
+  return {};
+}
+
+async function archiveInboundMediaToPrivateLibrary(params: {
+  orgId: string;
+  environment: string;
+  mediaId: string;
+  declaredMimeType?: string;
+  declaredFileName?: string;
+}): Promise<{ mediaAssetId: string; mimeType: string; fileName: string } | null> {
+  const health = getMediaStorageHealth();
+  if (!health.configured) return null;
+
+  try {
+    const downloaded = await downloadWhatsAppMedia({
+      organizationId: params.orgId,
+      environment: params.environment,
+      mediaId: params.mediaId,
+    });
+    if (!downloaded.success || !downloaded.buffer) return null;
+
+    const mimeType = (downloaded.mimeType || params.declaredMimeType || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    const spec = ALLOWED_MEDIA_SPECS[mimeType];
+    if (!spec || downloaded.buffer.length > spec.maxBytes) {
+      return null;
+    }
+
+    const usage = await getOrganizationStorageQuota(params.orgId);
+    if (usage.usedBytes + downloaded.buffer.length > usage.limitBytes) {
+      return null;
+    }
+
+    const fallbackExt = spec.extensions[0] || "bin";
+    const baseName = params.declaredFileName || `${spec.mediaType}-${params.mediaId.slice(-8)}.${fallbackExt}`;
+    const safeFileName = sanitizeMediaFileName(
+      baseName.includes(".") ? baseName : `${baseName}.${fallbackExt}`
+    );
+
+    const storageKey = buildTenantStorageKey(params.orgId, fallbackExt);
+    const stored = await uploadPrivateMediaObject({
+      organizationId: params.orgId,
+      storageKey,
+      buffer: downloaded.buffer,
+      mimeType,
+    });
+
+    const created = await prisma.mediaAsset.create({
+      data: {
+        organizationId: params.orgId,
+        fileName: safeFileName,
+        mimeType,
+        mediaType: spec.mediaType,
+        fileSize: downloaded.buffer.length,
+        folder: "Inbound WhatsApp",
+        storageProvider: stored.provider,
+        storageKey: stored.storageKey,
+      },
+      select: { id: true },
+    });
+
+    return {
+      mediaAssetId: created.id,
+      mimeType,
+      fileName: safeFileName,
+    };
+  } catch (err) {
+    if (!isMissingTableOrColumnError(err)) {
+      console.warn("[Meta Webhook] Best-effort inbound media archive skipped:", err);
+    }
+    return null;
+  }
+}
+
 function normalizeWaDigits(raw?: string): string {
   if (!raw) return "";
   return raw.replace(/\D/g, "").trim();
@@ -200,6 +322,10 @@ async function persistWebhookMessage(params: {
   status: string;
   msgTimestamp: Date;
   contactTag: string;
+  mediaId?: string;
+  mediaMimeType?: string;
+  mediaFileName?: string;
+  archiveInboundMedia?: boolean;
 }) {
   const {
     wamId,
@@ -214,6 +340,10 @@ async function persistWebhookMessage(params: {
     status,
     msgTimestamp,
     contactTag,
+    mediaId,
+    mediaMimeType,
+    mediaFileName,
+    archiveInboundMedia,
   } = params;
 
   const existingMsg = await prisma.message.findUnique({
@@ -267,6 +397,25 @@ async function persistWebhookMessage(params: {
     });
   }
 
+  let archivedMediaAssetId: string | undefined;
+  let resolvedMediaMimeType = mediaMimeType;
+  let resolvedMediaFileName = mediaFileName;
+
+  if (archiveInboundMedia && direction === "inbound" && mediaId) {
+    const archived = await archiveInboundMediaToPrivateLibrary({
+      orgId,
+      environment,
+      mediaId,
+      declaredMimeType: mediaMimeType,
+      declaredFileName: mediaFileName,
+    });
+    if (archived) {
+      archivedMediaAssetId = archived.mediaAssetId;
+      resolvedMediaMimeType = archived.mimeType;
+      resolvedMediaFileName = archived.fileName;
+    }
+  }
+
   try {
     await prisma.message.create({
       data: {
@@ -279,6 +428,10 @@ async function persistWebhookMessage(params: {
         type: msgType || "text",
         status,
         timestamp: msgTimestamp,
+        ...(archivedMediaAssetId ? { mediaAssetId: archivedMediaAssetId } : {}),
+        ...(mediaId ? { mediaId } : {}),
+        ...(resolvedMediaMimeType ? { mediaMimeType: resolvedMediaMimeType } : {}),
+        ...(resolvedMediaFileName ? { mediaFileName: resolvedMediaFileName } : {}),
       },
     });
   } catch (createErr: unknown) {
@@ -286,7 +439,30 @@ async function persistWebhookMessage(params: {
     if ((createErr as { code?: string })?.code === "P2002") {
       return { skipped: true };
     }
-    throw createErr;
+    if (isMissingTableOrColumnError(createErr)) {
+      try {
+        await prisma.message.create({
+          data: {
+            contactId: contact.id,
+            organizationId: orgId,
+            environment,
+            wamId,
+            direction,
+            content: contentText,
+            type: msgType || "text",
+            status,
+            timestamp: msgTimestamp,
+          },
+        });
+      } catch (fallbackErr: unknown) {
+        if ((fallbackErr as { code?: string })?.code === "P2002") {
+          return { skipped: true };
+        }
+        throw fallbackErr;
+      }
+    } else {
+      throw createErr;
+    }
   }
 
   const existingConv = await prisma.conversation.findFirst({
@@ -442,6 +618,7 @@ export async function POST(req: NextRequest) {
 
               try {
                 const contentText = extractMessageContent(msg);
+                const mediaMeta = extractMessageMediaMetadata(msg);
                 const persisted = await persistWebhookMessage({
                   wamId: msg.id,
                   orgId,
@@ -460,6 +637,10 @@ export async function POST(req: NextRequest) {
                       : isEcho
                       ? "WhatsApp Coexistence Echo"
                       : "WhatsApp Inbound",
+                  mediaId: mediaMeta.mediaId,
+                  mediaMimeType: mediaMeta.mediaMimeType,
+                  mediaFileName: mediaMeta.mediaFileName,
+                  archiveInboundMedia: !isEcho,
                 });
 
                 // Dispatch tenant-scoped automations ONLY for fresh, non-duplicate inbound messages

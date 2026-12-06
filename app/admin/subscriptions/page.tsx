@@ -103,6 +103,7 @@ export default function AdminSubscriptionsPage() {
   const [defaultCurrency, setDefaultCurrency] = useState("INR");
   const [supportedCurrencies, setSupportedCurrencies] = useState<string[]>(["INR", "USD", "EUR", "GBP"]);
   const [loading, setLoading] = useState(true);
+  const [billingSchemaReady, setBillingSchemaReady] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -177,6 +178,9 @@ export default function AdminSubscriptionsPage() {
 
       if (subRes.ok && subData.success) {
         setSubscriptions(subData.subscriptions || []);
+        if (typeof subData.billingSchemaReady === "boolean") {
+          setBillingSchemaReady(subData.billingSchemaReady);
+        }
         if (subData.defaultCurrency) setDefaultCurrency(subData.defaultCurrency);
       } else {
         setError(subData.error || "Unable to load subscriptions.");
@@ -540,6 +544,12 @@ export default function AdminSubscriptionsPage() {
     >
       {error && <AdminAlert variant="error" message={error} onDismiss={() => setError(null)} />}
       {success && <AdminAlert variant="success" message={success} onDismiss={() => setSuccess(null)} />}
+      {!billingSchemaReady && (
+        <AdminAlert
+          variant="warning"
+          message="Database billing tables are pending migration. Displaying safe workspace defaults until pending migrations are applied."
+        />
+      )}
 
       {/* Tab Navigation */}
       <div className="flex items-center justify-between flex-wrap gap-3 border-b border-slate-200">
@@ -596,6 +606,9 @@ export default function AdminSubscriptionsPage() {
               className="px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-700"
             >
               <option value="all">All Plans</option>
+              {!plans.some((p) => p.slug === "trial") && (
+                <option value="trial">Free Trial (7d / 1,000 msgs)</option>
+              )}
               {plans.map((p) => (
                 <option key={p.slug} value={p.slug}>
                   {p.name}

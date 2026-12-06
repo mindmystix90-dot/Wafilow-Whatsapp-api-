@@ -1,7 +1,7 @@
 import { getServerSession, Session } from "next-auth";
 import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
-import { isMissingColumnError } from "@/lib/db-errors";
+import { isMissingColumnError, sanitizeErrorForClient } from "@/lib/db-errors";
 import { prisma } from "@/lib/prisma";
 
 export class AuthError extends Error {
@@ -238,7 +238,7 @@ export function handleAuthError(error: unknown) {
     return NextResponse.json({ success: false, error: error.message }, { status: error.statusCode });
   }
   console.error("Internal Server Error:", error);
-  const message = error instanceof Error ? error.message : "Internal server error";
-  return NextResponse.json({ success: false, error: message }, { status: 500 });
+  const sanitized = sanitizeErrorForClient(error);
+  return NextResponse.json({ success: false, error: sanitized.message }, { status: sanitized.statusCode });
 }
 
