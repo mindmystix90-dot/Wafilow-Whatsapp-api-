@@ -504,3 +504,58 @@ test("Wafilow Quota Verification & Baseline Compatibility Suite", async (t) => {
     assert.equal(override.monthlyLimit, 10000);
   });
 });
+
+
+// Trial quota regression: one lifetime cap, independent of calendar-month boundaries.
+test("Active trial enforces 1,000 successful outbound messages from trial start", async () => {
+  clearInFlightReservations();
+  const organizationId = "org_trial_lifetime_quota";
+  const trialStartedAt = new Date("2026-12-01T12:00:00.000Z");
+  let capturedMessageWhere: any;
+
+  const mockDb = {
+    organization: {
+      findUnique: async () => ({
+        id: organizationId,
+        name: "Trial Workspace",
+        status: "active",
+        planTier: "starter",
+        monthlyLimit: 5000,
+      }),
+    },
+    tenantBilling: {
+      findUnique: async () => ({
+        trialStatus: "active",
+        trialStartedAt,
+        trialEndsAt: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000),
+        trialUsed: true,
+        subscriptionStatus: "trialing",
+        paymentStatus: "trial",
+      }),
+    },
+    message: {
+      count: async ({ where }: any) => {
+        capturedMessageWhere = where;
+        return 999;
+      },
+    },
+  };
+
+  const result = await checkAndReserveQuota(organizationId, mockDb, 1);
+  assert.equal(result.allowed, true);
+  assert.equal(result.limit, 1000);
+  assert.equal(result.used, 1000);
+  assert.equal(result.remaining, 0);
+  assert.equal(
+    new Date(capturedMessageWhere.timestamp.gte).toISOString(),
+    trialStartedAt.toISOString(),
+    "Trial usage must start at trialStartedAt, not the first day of the current month"
+  );
+  assert.deepEqual(
+    capturedMessageWhere.status.in,
+    ["sent", "delivered", "read"],
+    "Failed outbound messages must not consume the trial allowance"
+  );
+  result.reservation?.release();
+  clearInFlightReservations();
+});
