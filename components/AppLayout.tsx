@@ -47,6 +47,7 @@ const navItems: NavItem[] = [
   { href: "/inbox", label: "Live Inbox", icon: MessageSquare, section: "core" },
   { href: "/contacts", label: "Contacts", icon: Users, section: "core" },
   { href: "/templates", label: "Templates", icon: FileText, section: "core" },
+  { href: "/media", label: "Media Library", icon: Layers, section: "core" },
   { href: "/campaigns", label: "Broadcasts", icon: Megaphone, section: "engagement" },
   { href: "/automations", label: "Automations", icon: Bot, section: "engagement" },
   { href: "/integrations", label: "Integrations", icon: Layers, section: "engagement" },
