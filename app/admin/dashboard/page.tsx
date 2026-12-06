@@ -4,7 +4,13 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import AdminLayout from "@/components/AdminLayout";
 import { AdminAlert } from "@/components/admin/AdminUI";
-import { formatCurrency } from "@/lib/currency";
+import { formatCurrency } from "@/lib/currency-format";
+import {
+  normalizeDashboardMetrics,
+  normalizeSchemaHealthStatus,
+  type NormalizedAdminDashboardMetrics,
+  type NormalizedSchemaHealthStatus,
+} from "@/lib/admin-dashboard-helpers";
 import {
   Building2,
   Users,
@@ -19,64 +25,9 @@ import {
   Database,
 } from "lucide-react";
 
-interface SchemaHealthStatus {
-  healthy: boolean;
-  missingTables: string[];
-  missingColumns: Array<{ table: string; column: string }>;
-  appliedMigrationsCount: number;
-  hasMigrationsTable: boolean;
-}
-
-interface DashboardMetrics {
-  currency: string;
-  cached?: boolean;
-  timestamp: string;
-  organizations: {
-    total: number;
-    active: number;
-    suspended: number;
-  };
-  users: {
-    total: number;
-    customers: number;
-    admins: number;
-    superAdmins: number;
-    active: number;
-    suspended: number;
-  };
-  messaging: {
-    totalAllTime: number;
-    sentThisMonth: number;
-    delivered: number;
-    read: number;
-    failed: number;
-  };
-  whatsapp: {
-    total: number;
-    connected: number;
-    disconnected: number;
-    error: number;
-  };
-  trials: {
-    active: number;
-    expiringSoon: number;
-    expired: number;
-    converted: number;
-  };
-  subscriptions: {
-    plans: Record<string, number>;
-    currency: string;
-    estimatedMRRPaise: number;
-    estimatedMRR: number;
-    mrrByCurrency: Record<string, number>;
-    foreignCurrencyMrr: Record<string, number>;
-    hasLegacyForeignCurrency: boolean;
-  };
-}
-
 export default function AdminDashboardPage() {
-  const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
-  const [schemaHealth, setSchemaHealth] = useState<SchemaHealthStatus | null>(null);
+  const [metrics, setMetrics] = useState<NormalizedAdminDashboardMetrics | null>(null);
+  const [schemaHealth, setSchemaHealth] = useState<NormalizedSchemaHealthStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -91,16 +42,22 @@ export default function AdminDashboardPage() {
         fetch(url, { cache: "no-store" }),
         fetch("/api/admin/schema-status", { cache: "no-store" }).catch(() => null),
       ]);
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setMetrics(data);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        const normalizedMetrics = normalizeDashboardMetrics(data);
+        if (normalizedMetrics) {
+          setMetrics(normalizedMetrics);
+        } else {
+          setError("Received an unexpected platform metrics format.");
+        }
       } else {
-        setError(data.error || "Failed to load platform metrics.");
+        setError(data?.error || "Failed to load platform metrics.");
       }
       if (schemaRes && schemaRes.ok) {
         const schemaData = await schemaRes.json().catch(() => null);
-        if (schemaData?.success) {
-          setSchemaHealth(schemaData);
+        const normalizedSchema = normalizeSchemaHealthStatus(schemaData);
+        if (normalizedSchema) {
+          setSchemaHealth(normalizedSchema);
         }
       }
     } catch {
@@ -153,7 +110,9 @@ export default function AdminDashboardPage() {
         <AdminAlert variant="error" message={error} onDismiss={() => setError(null)} />
       )}
 
-      {schemaHealth && !schemaHealth.healthy && (
+      {schemaHealth &&
+        !schemaHealth.healthy &&
+        (schemaHealth.missingTables.length > 0 || schemaHealth.missingColumns.length > 0) && (
         <div className="mb-5 p-4 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs flex items-start gap-3">
           <Database className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
           <div className="space-y-1">

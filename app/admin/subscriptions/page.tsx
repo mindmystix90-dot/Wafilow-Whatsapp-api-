@@ -11,7 +11,7 @@ import {
   AdminPagination,
   AdminSkeletonRows,
 } from "@/components/admin/AdminUI";
-import { formatCurrency, majorToMinorUnits, minorToMajorUnits } from "@/lib/currency";
+import { formatCurrency, majorToMinorUnits, minorToMajorUnits } from "@/lib/currency-format";
 import {
   CreditCard,
   Search,

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import AppLayout from "@/components/AppLayout";
-import { formatCurrency } from "@/lib/currency";
+import { formatCurrency } from "@/lib/currency-format";
 import {
   CreditCard,
   Clock,

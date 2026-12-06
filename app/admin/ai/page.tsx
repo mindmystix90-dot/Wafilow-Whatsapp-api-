@@ -112,16 +112,16 @@ export default function SuperAdminAIControlPage() {
     setError(null);
     try {
       const res = await fetch("/api/admin/ai", { cache: "no-store" });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        setError(json.error || "Unable to load Super Admin AI controls.");
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success || !json?.centralConfig) {
+        setError(json?.error || "Unable to load Super Admin AI controls.");
       } else {
         setData(json);
-        setCentralProvider(json.centralConfig.provider);
-        setCentralModel(json.centralConfig.model);
-        setGlobalSpendLimit(json.centralConfig.globalMonthlySpendLimitUsd);
-        setGlobalRateLimit(json.centralConfig.globalRateLimitPerMin);
-        setCredProvider(json.centralConfig.provider);
+        setCentralProvider(json.centralConfig.provider || "gemini");
+        setCentralModel(json.centralConfig.model || "gemini-4-hydrogen");
+        setGlobalSpendLimit(json.centralConfig.globalMonthlySpendLimitUsd ?? 100);
+        setGlobalRateLimit(json.centralConfig.globalRateLimitPerMin ?? 120);
+        setCredProvider(json.centralConfig.provider || "gemini");
 
         const nextDrafts: Record<
           string,

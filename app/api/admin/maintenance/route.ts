@@ -35,13 +35,18 @@ export async function PUT(req: NextRequest) {
     const admin = await requireSuperAdmin();
     const body = await req.json().catch(() => ({}));
 
+    const maintenancePayload =
+      body && typeof body.maintenance === "object" && body.maintenance !== null
+        ? body.maintenance
+        : body;
+
     const {
       maintenanceMode,
       maintenanceMessage,
       registrationPaused,
       outboundPaused,
-      featureGate,
-    } = body;
+    } = maintenancePayload;
+    const { featureGate } = body;
 
     try {
       let updatedMaintenance = await getPlatformMaintenanceStatus();

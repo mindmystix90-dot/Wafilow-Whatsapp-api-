@@ -113,11 +113,38 @@ export async function GET() {
     });
 
     const allReady = checks.every((c) => c.ready);
+    const missingTables = checks.filter((c) => !c.tableExists).map((c) => c.table);
+    const missingColumns = checks.flatMap((c) =>
+      c.tableExists
+        ? c.missingColumns.map((column) => ({ table: c.table, column }))
+        : []
+    );
+
+    let hasMigrationsTable = false;
+    let appliedMigrationsCount = 0;
+    try {
+      const migRows = await prisma.$queryRaw<Array<{ count: bigint | number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM "_prisma_migrations"
+        WHERE finished_at IS NOT NULL
+      `;
+      hasMigrationsTable = true;
+      appliedMigrationsCount = Number(migRows?.[0]?.count ?? 0);
+    } catch {
+      // _prisma_migrations may not exist in pre-baseline databases; treat safely as absent
+      hasMigrationsTable = false;
+      appliedMigrationsCount = 0;
+    }
 
     return NextResponse.json({
       success: true,
       ready: allReady,
+      healthy: allReady,
       missingCount: checks.filter((c) => !c.ready).length,
+      missingTables,
+      missingColumns,
+      appliedMigrationsCount,
+      hasMigrationsTable,
       checks,
     });
   } catch (error) {

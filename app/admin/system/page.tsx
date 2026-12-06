@@ -145,15 +145,15 @@ export default function AdminSystemPage() {
               </span>
             </div>
             <AdminBadge
-              tone={health?.database.status === "healthy" ? "emerald" : "rose"}
+              tone={health?.database?.status === "healthy" ? "emerald" : "rose"}
             >
-              {health?.database.status || "CHECKING"}
+              {health?.database?.status || "CHECKING"}
             </AdminBadge>
           </div>
 
           <div className="space-y-1">
             <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums">
-              {health?.database.latencyMs ?? 0} ms
+              {health?.database?.latencyMs ?? 0} ms
             </div>
             <div className="text-xs text-slate-500">
               Round-trip query latency
@@ -181,10 +181,10 @@ export default function AdminSystemPage() {
 
           <div className="space-y-1">
             <div className="text-2xl font-bold text-slate-900 tabular-nums">
-              {health?.whatsappConnections.connected ?? 0} Active
+              {health?.whatsappConnections?.connected ?? 0} Active
             </div>
             <div className="text-xs text-slate-500 tabular-nums">
-              {health?.whatsappConnections.total ?? 0} configured WABAs
+              {health?.whatsappConnections?.total ?? 0} configured WABAs
             </div>
           </div>
 
@@ -245,7 +245,7 @@ export default function AdminSystemPage() {
               Environment
             </span>
             <span className="font-mono font-bold text-slate-900 uppercase">
-              {health?.environment.nodeEnv || "production"}
+              {health?.environment?.nodeEnv || "production"}
             </span>
           </div>
 
@@ -254,7 +254,7 @@ export default function AdminSystemPage() {
               Process Uptime
             </span>
             <span className="font-mono font-bold text-slate-900 tabular-nums">
-              {health?.environment.uptimeSeconds
+              {health?.environment?.uptimeSeconds
                 ? formatUptime(health.environment.uptimeSeconds)
                 : "Active"}
             </span>
@@ -366,7 +366,8 @@ export default function AdminSystemPage() {
                             <AdminBadge tone="orange">{log.action}</AdminBadge>
                           </td>
                           <td className="p-3.5 font-mono text-[11px] text-slate-500">
-                            {log.targetType}:{log.targetId.slice(0, 12)}...
+                            {log.targetType}:{String(log.targetId || "—").slice(0, 12)}
+                            {log.targetId && log.targetId.length > 12 ? "..." : ""}
                           </td>
                         </tr>
                       );
