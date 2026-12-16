@@ -41,6 +41,9 @@ import {
   Clock,
   X,
   Sparkles,
+  CalendarClock,
+  StickyNote,
+  Bell,
 } from "lucide-react";
 import {
   AutomationAction,
@@ -132,10 +135,36 @@ function TriggerNode({ data, selected }: NodeProps<Node<FlowNodeData>>) {
           <p className="text-xs text-slate-500 mt-1">Runs when a customer sends a WhatsApp message</p>
         )}
         {tType === "new_contact" && (
-          <p className="text-xs text-slate-500 mt-1">Runs when a new contact messages for the first time</p>
+          <p className="text-xs text-slate-500 mt-1">Runs when a new contact is added or messages first</p>
+        )}
+        {tType === "contact_created" && (
+          <p className="text-xs text-slate-500 mt-1">Runs when a CRM contact is created</p>
         )}
         {tType === "conversation_assigned" && (
           <p className="text-xs text-slate-500 mt-1">Runs when an inbox conversation is assigned</p>
+        )}
+        {tType === "tag_added" && (
+          <p className="text-xs text-slate-500 mt-1 truncate">
+            {data.triggerConfig?.tag ? `When tag "${data.triggerConfig.tag}" is added` : "Runs when a contact tag is added"}
+          </p>
+        )}
+        {tType === "lead_status_changed" && (
+          <p className="text-xs text-slate-500 mt-1 truncate">
+            {data.triggerConfig?.targetLeadStatus
+              ? `Lead status → ${data.triggerConfig.targetLeadStatus}`
+              : "Runs when lead status changes"}
+          </p>
+        )}
+        {tType === "reminder_due" && (
+          <p className="text-xs text-slate-500 mt-1">Runs when a scheduled reminder becomes due</p>
+        )}
+        {tType === "follow_up_overdue" && (
+          <p className="text-xs text-slate-500 mt-1">Runs when a customer follow-up becomes overdue</p>
+        )}
+        {tType === "contact_inactive" && (
+          <p className="text-xs text-slate-500 mt-1">
+            Inactive for {data.triggerConfig?.inactivityDays || 7}+ days
+          </p>
         )}
       </div>
       <Handle
@@ -212,8 +241,13 @@ function ActionNode({ data, selected }: NodeProps<Node<FlowNodeData>>) {
   else if (action?.type === "send_document") summary = action.filename || (action.mediaAssetId ? "Document selected" : "Pick document from Media Library");
   else if (action?.type === "add_contact_tag") summary = action.tag ? `+ Tag: ${action.tag}` : "Set tag...";
   else if (action?.type === "remove_contact_tag") summary = action.tag ? `- Tag: ${action.tag}` : "Set tag...";
-  else if (action?.type === "assign_conversation") summary = action.assignedUserId ? "Assign to agent" : "Unassign conversation";
+  else if (action?.type === "assign_conversation") summary = action.assignedUserId ? "Assign conversation to agent" : "Unassign conversation";
+  else if (action?.type === "assign_team_member") summary = action.assignedUserId ? "Assign contact & chat to member" : "Unassign team member";
   else if (action?.type === "update_contact_field") summary = `${action.field}: ${action.value || "..."}`;
+  else if (action?.type === "update_lead_status") summary = `Lead stage → ${action.leadStatus || "interested"}`;
+  else if (action?.type === "create_reminder") summary = action.title || "Schedule follow-up reminder...";
+  else if (action?.type === "add_internal_note") summary = action.content || "Add internal CRM note...";
+  else if (action?.type === "notify_assigned_agent") summary = action.title || action.message || "Alert assigned agent...";
   else if (action?.type === "delay") summary = `Wait ${action.seconds || 1} second${(action.seconds || 1) === 1 ? "" : "s"}`;
   else if (action?.type === "ai_classify") summary = `Categories: ${(action.categories || []).join(", ") || "Configure..."}`;
   else if (action?.type === "ai_generate_reply") summary = action.instructions || "Enter AI reply instructions...";
@@ -412,6 +446,69 @@ const PALETTE_GROUPS: Array<{ title: string; items: PaletteItem[] }> = [
       },
       {
         kind: "action",
+        label: "Assign Team Member",
+        description: "Set CRM owner & conversation assignee",
+        icon: UserCheck,
+        defaultData: () => ({
+          label: "Assign Team Member",
+          action: { type: "assign_team_member", assignedUserId: null },
+        }),
+      },
+      {
+        kind: "action",
+        label: "Update Lead Status",
+        description: "Move contact along pipeline stage",
+        icon: UserCog,
+        defaultData: () => ({
+          label: "Update Lead Status",
+          action: { type: "update_lead_status", leadStatus: "follow_up" },
+        }),
+      },
+      {
+        kind: "action",
+        label: "Create Reminder",
+        description: "Schedule team follow-up reminder",
+        icon: CalendarClock,
+        defaultData: () => ({
+          label: "Create Reminder",
+          action: {
+            type: "create_reminder",
+            title: "Follow up with {{contact.name}}",
+            reminderType: "follow_up_lead",
+            delayHours: 24,
+            deliveryMethod: "in_app",
+          },
+        }),
+      },
+      {
+        kind: "action",
+        label: "Add Internal Note",
+        description: "Log private note on contact CRM profile",
+        icon: StickyNote,
+        defaultData: () => ({
+          label: "Add Internal Note",
+          action: {
+            type: "add_internal_note",
+            content: "Automated follow-up note for {{contact.name}}.",
+          },
+        }),
+      },
+      {
+        kind: "action",
+        label: "Notify Assigned Agent",
+        description: "Send in-app alert to contact owner",
+        icon: Bell,
+        defaultData: () => ({
+          label: "Notify Assigned Agent",
+          action: {
+            type: "notify_assigned_agent",
+            title: "Contact follow-up alert",
+            message: "{{contact.name}} requires attention.",
+          },
+        }),
+      },
+      {
+        kind: "action",
         label: "Add Contact Tag",
         description: "Label contact for segmentation",
         icon: Tag,
@@ -433,7 +530,7 @@ const PALETTE_GROUPS: Array<{ title: string; items: PaletteItem[] }> = [
       {
         kind: "action",
         label: "Update Contact",
-        description: "Update contact name or status",
+        description: "Update name, status, or company",
         icon: UserCog,
         defaultData: () => ({
           label: "Update Contact",
@@ -1018,8 +1115,14 @@ export default function AutomationCanvasBuilder({
                     >
                       <option value="incoming_message">Incoming WhatsApp Message</option>
                       <option value="keyword">Keyword Match</option>
-                      <option value="new_contact">New Contact Created</option>
+                      <option value="new_contact">New Contact / First Message</option>
+                      <option value="contact_created">CRM Contact Created</option>
                       <option value="conversation_assigned">Conversation Assigned</option>
+                      <option value="tag_added">Contact Tag Added</option>
+                      <option value="lead_status_changed">Lead Status Changed</option>
+                      <option value="reminder_due">Reminder Due</option>
+                      <option value="follow_up_overdue">Follow-up Overdue</option>
+                      <option value="contact_inactive">Contact Inactive</option>
                     </select>
                   </div>
 
@@ -1093,6 +1196,112 @@ export default function AutomationCanvasBuilder({
                           </option>
                         ))}
                       </select>
+                    </div>
+                  )}
+
+                  {selectedNode.data.triggerType === "tag_added" && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Match Specific Tag (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={selectedNode.data.triggerConfig?.tag || ""}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            triggerConfig: {
+                              ...prev.triggerConfig,
+                              tag: e.target.value,
+                            },
+                          }))
+                        }
+                        placeholder="e.g. VIP (leave blank for any tag)"
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  )}
+
+                  {selectedNode.data.triggerType === "lead_status_changed" && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Target Lead Status (optional)
+                      </label>
+                      <select
+                        value={selectedNode.data.triggerConfig?.targetLeadStatus || ""}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            triggerConfig: {
+                              ...prev.triggerConfig,
+                              targetLeadStatus: e.target.value || undefined,
+                            },
+                          }))
+                        }
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="">Any lead status change</option>
+                        <option value="new">New</option>
+                        <option value="contacted">Contacted</option>
+                        <option value="interested">Interested</option>
+                        <option value="follow_up">Follow-up Needed</option>
+                        <option value="converted">Converted</option>
+                        <option value="lost">Lost</option>
+                      </select>
+                    </div>
+                  )}
+
+                  {(selectedNode.data.triggerType === "reminder_due" ||
+                    selectedNode.data.triggerType === "follow_up_overdue") && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Reminder Type Filter (optional)
+                      </label>
+                      <select
+                        value={selectedNode.data.triggerConfig?.reminderType || ""}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            triggerConfig: {
+                              ...prev.triggerConfig,
+                              reminderType: e.target.value || undefined,
+                            },
+                          }))
+                        }
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="">All reminder types</option>
+                        <option value="follow_up_lead">Follow up Lead</option>
+                        <option value="call_customer">Call Customer</option>
+                        <option value="send_whatsapp_message">Send WhatsApp Message</option>
+                        <option value="payment_followup">Payment Follow-up</option>
+                        <option value="appointment_reminder">Appointment Reminder</option>
+                        <option value="custom">Custom</option>
+                      </select>
+                    </div>
+                  )}
+
+                  {selectedNode.data.triggerType === "contact_inactive" && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Inactivity Threshold (days)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        value={selectedNode.data.triggerConfig?.inactivityDays ?? 7}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            triggerConfig: {
+                              ...prev.triggerConfig,
+                              inactivityDays: Math.min(365, Math.max(1, Number(e.target.value) || 7)),
+                            },
+                          }))
+                        }
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                      />
                     </div>
                   )}
                 </div>
@@ -1177,6 +1386,9 @@ export default function AutomationCanvasBuilder({
                           <option value="contact.phoneNumber">Contact Phone</option>
                           <option value="contact.tags">Contact Tags</option>
                           <option value="contact.status">Contact Status</option>
+                          <option value="contact.leadStatus">Contact Lead Status</option>
+                          <option value="contact.company">Contact Company</option>
+                          <option value="contact.source">Contact Source</option>
                           <option value="time.business_hours">Business Hours</option>
                         </select>
 
@@ -1472,21 +1684,30 @@ export default function AutomationCanvasBuilder({
                         <label className="block text-xs font-semibold text-slate-700 mb-1">Contact Field</label>
                         <select
                           value={selectedNode.data.action.field}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const val = e.target.value as "name" | "status" | "leadStatus" | "company";
                             updateSelectedNodeData((prev) => ({
                               ...prev,
                               action: {
                                 type: "update_contact_field",
-                                field: e.target.value === "name" ? "name" : "status",
+                                field: val,
                                 value:
-                                  prev.action?.type === "update_contact_field" ? prev.action.value : "active",
+                                  val === "status"
+                                    ? "active"
+                                    : val === "leadStatus"
+                                    ? "contacted"
+                                    : prev.action?.type === "update_contact_field"
+                                    ? prev.action.value
+                                    : "",
                               },
-                            }))
-                          }
+                            }));
+                          }}
                           className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
                         >
-                          <option value="status">Status</option>
+                          <option value="status">Customer Status</option>
+                          <option value="leadStatus">Lead Status</option>
                           <option value="name">Name</option>
+                          <option value="company">Company</option>
                         </select>
                       </div>
                       <div>
@@ -1511,6 +1732,28 @@ export default function AutomationCanvasBuilder({
                             <option value="blocked">Blocked</option>
                             <option value="opted_out">Opted Out</option>
                           </select>
+                        ) : selectedNode.data.action.field === "leadStatus" ? (
+                          <select
+                            value={selectedNode.data.action.value}
+                            onChange={(e) =>
+                              updateSelectedNodeData((prev) => ({
+                                ...prev,
+                                action: {
+                                  type: "update_contact_field",
+                                  field: "leadStatus",
+                                  value: e.target.value,
+                                },
+                              }))
+                            }
+                            className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                          >
+                            <option value="new">New</option>
+                            <option value="contacted">Contacted</option>
+                            <option value="interested">Interested</option>
+                            <option value="follow_up">Follow-up</option>
+                            <option value="converted">Converted</option>
+                            <option value="lost">Lost</option>
+                          </select>
                         ) : (
                           <input
                             type="text"
@@ -1520,7 +1763,10 @@ export default function AutomationCanvasBuilder({
                                 ...prev,
                                 action: {
                                   type: "update_contact_field",
-                                  field: "name",
+                                  field:
+                                    prev.action?.type === "update_contact_field"
+                                      ? prev.action.field
+                                      : "name",
                                   value: e.target.value,
                                 },
                               }))
@@ -1530,6 +1776,266 @@ export default function AutomationCanvasBuilder({
                         )}
                       </div>
                     </>
+                  )}
+
+                  {selectedNode.data.action.type === "update_lead_status" && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        New Lead Pipeline Stage
+                      </label>
+                      <select
+                        value={selectedNode.data.action.leadStatus}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            action: {
+                              type: "update_lead_status",
+                              leadStatus: e.target.value as
+                                | "new"
+                                | "contacted"
+                                | "interested"
+                                | "follow_up"
+                                | "converted"
+                                | "lost",
+                            },
+                          }))
+                        }
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="new">New</option>
+                        <option value="contacted">Contacted</option>
+                        <option value="interested">Interested</option>
+                        <option value="follow_up">Follow-up</option>
+                        <option value="converted">Converted</option>
+                        <option value="lost">Lost</option>
+                      </select>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "assign_team_member" && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Assign Contact &amp; Chat to Member
+                      </label>
+                      <select
+                        value={selectedNode.data.action.assignedUserId || ""}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            action: {
+                              type: "assign_team_member",
+                              assignedUserId: e.target.value || null,
+                            },
+                          }))
+                        }
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="">Unassign</option>
+                        {teamMembers.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name || m.email}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "create_reminder" && (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Reminder Title
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedNode.data.action.title}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "create_reminder"
+                                  ? prev.action
+                                  : { type: "create_reminder" as const, title: "" }),
+                                title: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Follow up with {{contact.name}}"
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Reminder Type
+                        </label>
+                        <select
+                          value={selectedNode.data.action.reminderType || "follow_up_lead"}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "create_reminder"
+                                  ? prev.action
+                                  : { type: "create_reminder" as const, title: "" }),
+                                reminderType: e.target.value as
+                                  | "follow_up_lead"
+                                  | "call_customer"
+                                  | "send_whatsapp_message"
+                                  | "payment_followup"
+                                  | "appointment_reminder"
+                                  | "custom",
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                        >
+                          <option value="follow_up_lead">Follow up Lead</option>
+                          <option value="call_customer">Call Customer</option>
+                          <option value="send_whatsapp_message">Send WhatsApp Message</option>
+                          <option value="payment_followup">Payment Follow-up</option>
+                          <option value="appointment_reminder">Appointment Reminder</option>
+                          <option value="custom">Custom</option>
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">
+                            Delay Days
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={90}
+                            value={selectedNode.data.action.delayDays ?? 0}
+                            onChange={(e) =>
+                              updateSelectedNodeData((prev) => ({
+                                ...prev,
+                                action: {
+                                  ...(prev.action?.type === "create_reminder"
+                                    ? prev.action
+                                    : { type: "create_reminder" as const, title: "" }),
+                                  delayDays: Math.max(0, Number(e.target.value) || 0),
+                                },
+                              }))
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">
+                            Delay Hours
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={720}
+                            value={selectedNode.data.action.delayHours ?? 24}
+                            onChange={(e) =>
+                              updateSelectedNodeData((prev) => ({
+                                ...prev,
+                                action: {
+                                  ...(prev.action?.type === "create_reminder"
+                                    ? prev.action
+                                    : { type: "create_reminder" as const, title: "" }),
+                                  delayHours: Math.max(0, Number(e.target.value) || 0),
+                                },
+                              }))
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Delivery Method
+                        </label>
+                        <select
+                          value={selectedNode.data.action.deliveryMethod || "in_app"}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "create_reminder"
+                                  ? prev.action
+                                  : { type: "create_reminder" as const, title: "" }),
+                                deliveryMethod: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                        >
+                          <option value="in_app">In-App Notification</option>
+                          <option value="in_app,email">In-App + Email (when configured)</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "add_internal_note" && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Internal CRM Note
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={selectedNode.data.action.content}
+                        onChange={(e) =>
+                          updateSelectedNodeData((prev) => ({
+                            ...prev,
+                            action: { type: "add_internal_note", content: e.target.value },
+                          }))
+                        }
+                        placeholder="Note content... Supports {{contact.name}}"
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  )}
+
+                  {selectedNode.data.action.type === "notify_assigned_agent" && (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Notification Title
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedNode.data.action.title}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "notify_assigned_agent"
+                                  ? prev.action
+                                  : { type: "notify_assigned_agent" as const, title: "", message: "" }),
+                                title: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Notification Message
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={selectedNode.data.action.message}
+                          onChange={(e) =>
+                            updateSelectedNodeData((prev) => ({
+                              ...prev,
+                              action: {
+                                ...(prev.action?.type === "notify_assigned_agent"
+                                  ? prev.action
+                                  : { type: "notify_assigned_agent" as const, title: "", message: "" }),
+                                message: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                    </div>
                   )}
                   {selectedNode.data.action.type === "delay" && (
                     <div>

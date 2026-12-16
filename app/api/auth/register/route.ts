@@ -3,6 +3,8 @@ import { prisma } from "@/lib/prisma";
 import bcrypt from "bcryptjs";
 import { evaluateReleaseGate } from "@/lib/release-gate";
 import { startOrganizationTrialTx } from "@/lib/trial";
+import { normalizePhoneToE164 } from "@/lib/phone";
+import { isMissingColumnError } from "@/lib/db-errors";
 
 export const dynamic = "force-dynamic";
 
@@ -23,7 +25,17 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json().catch(() => ({}));
-    const { name, email, password, organizationName, role } = body;
+    const {
+      name,
+      email,
+      password,
+      confirmPassword,
+      organizationName,
+      phoneCountryCode,
+      phoneNumber,
+      phone,
+      role,
+    } = body;
 
     // Security Hardening: Never allow public registration to inject administrative roles
     if (role && (role === "super_admin" || role === "admin")) {
@@ -33,9 +45,28 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (!name || typeof name !== "string" || !name.trim()) {
+      return NextResponse.json(
+        { success: false, error: "Full name is required." },
+        { status: 400 }
+      );
+    }
+
     if (!email || typeof email !== "string" || !email.includes("@")) {
       return NextResponse.json(
         { success: false, error: "A valid email address is required." },
+        { status: 400 }
+      );
+    }
+
+    const rawPhone = typeof phoneNumber === "string" ? phoneNumber : typeof phone === "string" ? phone : "";
+    const phoneNorm = normalizePhoneToE164(
+      rawPhone,
+      typeof phoneCountryCode === "string" ? phoneCountryCode : undefined
+    );
+    if (!phoneNorm.valid) {
+      return NextResponse.json(
+        { success: false, error: phoneNorm.error || "A valid international phone number is required." },
         { status: 400 }
       );
     }
@@ -47,9 +78,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (confirmPassword !== undefined && password !== confirmPassword) {
+      return NextResponse.json(
+        { success: false, error: "Password and confirmation password do not match." },
+        { status: 400 }
+      );
+    }
+
     const normalizedEmail = email.toLowerCase().trim();
 
-    // Check if user already exists (explicit select protects against pre-migration User.status column)
+    // Check if user already exists by email (explicit select protects against pre-migration columns)
     const existingUser = await prisma.user.findUnique({
       where: { email: normalizedEmail },
       select: { id: true },
@@ -62,13 +100,30 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Prevent accidental duplicate registrations by personal phone number
+    try {
+      const existingPhoneUser = await prisma.user.findFirst({
+        where: { phoneNumber: phoneNorm.e164 },
+        select: { id: true },
+      });
+      if (existingPhoneUser) {
+        return NextResponse.json(
+          { success: false, error: "An account with this phone number is already registered." },
+          { status: 409 }
+        );
+      }
+    } catch (phoneLookupErr) {
+      if (!isMissingColumnError(phoneLookupErr)) {
+        throw phoneLookupErr;
+      }
+    }
+
     // Hash password securely with bcrypt
     const hashedPassword = await bcrypt.hash(password, 10);
 
     // Atomically setup Organization, automatic 7-day / 1,000-message Free Trial, and User inside a transaction.
-    // Server strictly controls planTier, monthlyLimit, and trial dates — client fields are completely ignored.
+    // Never creates a WhatsAppConnection from the signup personal phone number.
     const { user: newUser, trial } = await prisma.$transaction(async (tx) => {
-      // Re-verify inside transaction to avoid race conditions
       const duplicateInTx = await tx.user.findUnique({
         where: { email: normalizedEmail },
         select: { id: true },
@@ -78,19 +133,33 @@ export async function POST(req: NextRequest) {
         throw new Error("EMAIL_EXISTS");
       }
 
-      // Guaranteed Multi-Tenant Isolation:
-      // Always create a dedicated, independent Organization for every newly registered customer.
-      // Newly created organizations start in an unconfigured state with no WhatsApp credentials,
-      // ensuring zero data leakage or connection inheritance.
+      try {
+        const dupPhoneInTx = await tx.user.findFirst({
+          where: { phoneNumber: phoneNorm.e164 },
+          select: { id: true },
+        });
+        if (dupPhoneInTx) {
+          throw new Error("PHONE_EXISTS");
+        }
+      } catch (txPhoneErr) {
+        if (txPhoneErr instanceof Error && txPhoneErr.message === "PHONE_EXISTS") {
+          throw txPhoneErr;
+        }
+        if (!isMissingColumnError(txPhoneErr)) {
+          throw txPhoneErr;
+        }
+      }
+
+      // Guaranteed Multi-Tenant Isolation: dedicated Organization with unconfigured WhatsApp fields
       const cleanOrgName =
         (typeof organizationName === "string" && organizationName.trim()) ||
-        `${name?.trim() || normalizedEmail.split("@")[0]}'s Workspace`;
+        `${name.trim()}'s Workspace`;
 
       let newOrg: { id: string };
       try {
         newOrg = await tx.organization.create({
           data: {
-            name: cleanOrgName,
+            name: cleanOrgName.slice(0, 120),
             planTier: "trial",
             monthlyLimit: 1000,
             status: "active",
@@ -103,11 +172,10 @@ export async function POST(req: NextRequest) {
           select: { id: true },
         });
       } catch (orgCreateErr) {
-        const { isMissingColumnError } = await import("@/lib/db-errors");
         if (isMissingColumnError(orgCreateErr)) {
           newOrg = await tx.organization.create({
             data: {
-              name: cleanOrgName,
+              name: cleanOrgName.slice(0, 120),
               webhookVerifyToken: `wafilow_${Math.random().toString(36).substring(2, 12)}_${Date.now().toString(36)}`,
               accessToken: null,
               phoneNumberId: null,
@@ -122,26 +190,60 @@ export async function POST(req: NextRequest) {
       }
       const targetOrgId = newOrg.id;
 
-      // Create workspace owner account in PostgreSQL
-      const createdUser = await tx.user.create({
-        data: {
-          name: (typeof name === "string" && name.trim()) || normalizedEmail.split("@")[0],
-          email: normalizedEmail,
-          password: hashedPassword,
-          role: "customer",
-          organizationId: targetOrgId,
-        },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          role: true,
-          organizationId: true,
-          createdAt: true,
-        },
-      });
+      let createdUser: {
+        id: string;
+        name: string | null;
+        email: string | null;
+        role: string;
+        organizationId: string | null;
+        phoneCountryCode?: string | null;
+        phoneNumber?: string | null;
+        createdAt: Date;
+      };
 
-      // Automatically activate the 7-day / 1,000-message Free Trial for every newly created organization
+      try {
+        createdUser = await tx.user.create({
+          data: {
+            name: name.trim().slice(0, 100),
+            email: normalizedEmail,
+            password: hashedPassword,
+            role: "customer",
+            organizationId: targetOrgId,
+            phoneCountryCode: phoneNorm.countryCode,
+            phoneNumber: phoneNorm.e164,
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            organizationId: true,
+            phoneCountryCode: true,
+            phoneNumber: true,
+            createdAt: true,
+          },
+        });
+      } catch (userColErr) {
+        if (!isMissingColumnError(userColErr)) throw userColErr;
+        createdUser = await tx.user.create({
+          data: {
+            name: name.trim().slice(0, 100),
+            email: normalizedEmail,
+            password: hashedPassword,
+            role: "customer",
+            organizationId: targetOrgId,
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            organizationId: true,
+            createdAt: true,
+          },
+        });
+      }
+
       const trialActivation = await startOrganizationTrialTx(tx, targetOrgId, {
         planSlug: "trial",
         actorId: createdUser.id,
@@ -174,6 +276,12 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
+    if (error instanceof Error && error.message === "PHONE_EXISTS") {
+      return NextResponse.json(
+        { success: false, error: "An account with this phone number is already registered." },
+        { status: 409 }
+      );
+    }
 
     console.error("[Register Error]:", error);
     return NextResponse.json(
@@ -182,4 +290,3 @@ export async function POST(req: NextRequest) {
     );
   }
 }
-

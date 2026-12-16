@@ -33,6 +33,9 @@ import {
   Sparkles,
   Loader2,
   ChevronDown,
+  CalendarClock,
+  Bell,
+  CheckCheck,
 } from "lucide-react";
 
 interface AppLayoutProps {
@@ -45,10 +48,21 @@ interface AppLayoutProps {
   hideMobileHeader?: boolean;
 }
 
+interface NotificationItem {
+  id: string;
+  title: string;
+  message: string;
+  type: string;
+  linkUrl: string | null;
+  isRead: boolean;
+  createdAt: string;
+}
+
 const NAV_ICON_MAP: Record<CustomerNavDefinition["iconKey"], typeof BarChart3> = {
   dashboard: BarChart3,
   inbox: MessageSquare,
   contacts: Users,
+  reminders: CalendarClock,
   templates: FileText,
   campaigns: Megaphone,
   automations: Bot,
@@ -77,6 +91,9 @@ export default function AppLayout({
   const currentPathKey = pathname ?? "/";
   const [drawerOpenPath, setDrawerOpenPath] = useState<string | null>(null);
   const [accountMenuOpenPath, setAccountMenuOpenPath] = useState<string | null>(null);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadNotifs, setUnreadNotifs] = useState(0);
   const mobileMenuOpen = drawerOpenPath === currentPathKey;
   const accountMenuOpen = accountMenuOpenPath === currentPathKey;
 
@@ -87,6 +104,7 @@ export default function AppLayout({
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const accountMenuRef = useRef<HTMLDivElement>(null);
+  const notifContainerRef = useRef<HTMLDivElement>(null);
   const wasDrawerOpenRef = useRef(false);
 
   const navItems = getCustomerNavItems();
@@ -155,6 +173,56 @@ export default function AppLayout({
       active = false;
     };
   }, []);
+
+  const refreshNotifications = useCallback(async () => {
+    try {
+      const res = await fetch("/api/notifications?limit=15", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success) {
+        setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
+        setUnreadNotifs(Number(data.unreadCount || 0));
+      }
+    } catch {
+      // Non-blocking notification fetch
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    async function loadNotifs() {
+      try {
+        const res = await fetch("/api/notifications?limit=15", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (active && data?.success) {
+          setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
+          setUnreadNotifs(Number(data.unreadCount || 0));
+        }
+      } catch {
+        // Soft fail
+      }
+    }
+    loadNotifs();
+    const timer = window.setInterval(loadNotifs, 60000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const handleMarkNotificationRead = async (id?: string) => {
+    try {
+      await fetch("/api/notifications", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(id ? { id } : { markAll: true }),
+      });
+      await refreshNotifications();
+    } catch {
+      // Soft fail
+    }
+  };
 
   // Close mobile drawer when viewport widens to desktop/tablet (>= 768px)
   useEffect(() => {
@@ -235,6 +303,33 @@ export default function AppLayout({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [accountMenuOpen]);
+
+  // Close notification popover on outside click or Escape
+  useEffect(() => {
+    if (!notifOpen) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        notifContainerRef.current &&
+        !notifContainerRef.current.contains(event.target as Node)
+      ) {
+        setNotifOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setNotifOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [notifOpen]);
 
   const renderWhatsAppStatusLink = (onNavigate?: () => void) => (
     <Link
@@ -404,6 +499,19 @@ export default function AppLayout({
                     ? "Connected"
                     : "Setup"}
                 </span>
+              </Link>
+
+              <Link
+                href="/reminders"
+                aria-label="Reminders and notifications"
+                className="relative min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadNotifs > 0 && (
+                  <span className="absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                    {unreadNotifs > 9 ? "9+" : unreadNotifs}
+                  </span>
+                )}
               </Link>
 
               {/* Mobile Account Dropdown */}
@@ -691,7 +799,133 @@ export default function AppLayout({
                 </p>
               )}
             </div>
-            {action && <div className="shrink-0 w-full sm:w-auto">{action}</div>}
+            <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto justify-end">
+              {/* Notification Center Bell */}
+              <div className="relative hidden md:block" ref={notifContainerRef}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !notifOpen;
+                    setNotifOpen(next);
+                    if (next) {
+                      void refreshNotifications();
+                    }
+                  }}
+                  aria-label="Open notifications"
+                  aria-expanded={notifOpen}
+                  className="relative min-w-[40px] min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                >
+                  <Bell className="w-4 h-4" />
+                  {unreadNotifs > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                      {unreadNotifs > 9 ? "9+" : unreadNotifs}
+                    </span>
+                  )}
+                </button>
+
+                {notifOpen && (
+                  <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-white dark:bg-[#0c1220] border border-slate-200 dark:border-slate-800 shadow-xl z-50 overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white">
+                          Notifications
+                        </span>
+                        {unreadNotifs > 0 && (
+                          <span className="text-[11px] font-semibold text-[#5938F5] tabular-nums">
+                            {unreadNotifs} unread
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {unreadNotifs > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkNotificationRead()}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-[#5938F5] cursor-pointer"
+                          >
+                            <CheckCheck className="w-3.5 h-3.5" />
+                            Mark all read
+                          </button>
+                        )}
+                        <Link
+                          href="/reminders"
+                          onClick={() => setNotifOpen(false)}
+                          className="text-[11px] font-semibold text-[#5938F5] hover:underline"
+                        >
+                          Reminders
+                        </Link>
+                      </div>
+                    </div>
+
+                    <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {notifications.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-slate-500">
+                          No notifications yet. Due reminders and CRM alerts will appear here.
+                        </div>
+                      ) : (
+                        notifications.map((n) => (
+                          <div
+                            key={n.id}
+                            className={`px-4 py-3 text-xs transition-colors ${
+                              n.isRead
+                                ? "bg-white dark:bg-[#0c1220] text-slate-600 dark:text-slate-400"
+                                : "bg-indigo-50/50 dark:bg-indigo-950/20 text-slate-900 dark:text-slate-100"
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="font-semibold text-slate-900 dark:text-white truncate">
+                                  {n.title}
+                                </div>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                                  {n.message}
+                                </p>
+                                <div className="flex items-center gap-3 mt-1.5 text-[10px] text-slate-400 tabular-nums">
+                                  <span>
+                                    {new Date(n.createdAt).toLocaleString([], {
+                                      month: "short",
+                                      day: "numeric",
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                    })}
+                                  </span>
+                                  {n.linkUrl && (
+                                    <Link
+                                      href={n.linkUrl}
+                                      onClick={() => {
+                                        if (!n.isRead) void handleMarkNotificationRead(n.id);
+                                        setNotifOpen(false);
+                                      }}
+                                      className="font-semibold text-[#5938F5] hover:underline"
+                                    >
+                                      Open →
+                                    </Link>
+                                  )}
+                                  {!n.isRead && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleMarkNotificationRead(n.id)}
+                                      className="font-semibold text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                                    >
+                                      Mark read
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              {!n.isRead && (
+                                <span className="w-2 h-2 rounded-full bg-[#5938F5] shrink-0 mt-1" />
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {action && <div className="shrink-0 w-full sm:w-auto">{action}</div>}
+            </div>
           </div>
         </header>
 

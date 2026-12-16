@@ -8,6 +8,7 @@ interface FbResponse {
 
 interface FbInitOptions {
   appId?: string;
+  autoLogAppEvents?: boolean;
   cookie?: boolean;
   xfbml?: boolean;
   version?: string;
@@ -15,6 +16,9 @@ interface FbInitOptions {
 }
 
 interface FbLoginOptions {
+  config_id?: string;
+  response_type?: string;
+  override_default_response_type?: boolean;
   scope?: string;
   extras?: Record<string, unknown>;
   [key: string]: unknown;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import AppLayout from "@/components/AppLayout";
 import {
   Search,
@@ -128,12 +128,13 @@ export default function IntegrationsPage() {
   const [businessName, setBusinessName] = useState<string | null>(null);
   const [displayPhone, setDisplayPhone] = useState<string | null>(null);
   const [verifiedName, setVerifiedName] = useState<string | null>(null);
-  const [appId, setAppId] = useState("3356483501181888");
+  const [appId, setAppId] = useState("");
   const [configId, setConfigId] = useState<string | null>(null);
   const [configLoaded, setConfigLoaded] = useState(false);
-  const [apiVersion, setApiVersion] = useState("v24.0");
 
-  const isEmbeddedSignupConfigured = Boolean(configId && configId.trim().length > 0);
+  const isEmbeddedSignupConfigured = Boolean(
+    appId && appId.trim().length > 0 && configId && configId.trim().length > 0
+  );
   const showMissingConfigError = configLoaded && !isEmbeddedSignupConfigured;
 
   // UI States
@@ -151,16 +152,24 @@ export default function IntegrationsPage() {
   });
 
   // Action states
+  const signupInFlightRef = useRef(false);
   const [isLaunchingSignup, setIsLaunchingSignup] = useState(false);
+  const [replaceExistingArmed, setReplaceExistingArmed] = useState(false);
   const [signupSuccess, setSignupSuccess] = useState<{
+    message?: string;
     businessName?: string | null;
     wabaId?: string | null;
     phoneNumberId?: string | null;
     displayPhoneNumber?: string | null;
     verifiedName?: string | null;
     isCoexistence?: boolean;
+    coexistence?: {
+      syncStatus?: string;
+      missingImplementationNote?: string | null;
+    };
   } | null>(null);
   const [signupError, setSignupError] = useState<string | null>(null);
+  const [needsReplaceConfirmation, setNeedsReplaceConfirmation] = useState(false);
 
   const [isTestingConnection, setIsTestingConnection] = useState(false);
   const [connectionTestResult, setConnectionTestResult] = useState<{
@@ -191,9 +200,8 @@ export default function IntegrationsPage() {
             setWabaId(data.wabaId || "");
             setVerifyToken(data.verifyToken || "wafilow_webhook_token_secure_9921");
             setHasServerToken(Boolean(data.hasAccessToken));
-            if (data.appId) setAppId(data.appId);
+            if (data.appId) setAppId(String(data.appId).trim());
             setConfigId(data.configId ? String(data.configId).trim() : null);
-            if (data.apiVersion) setApiVersion(data.apiVersion);
             if (data.businessName) setBusinessName(data.businessName);
             if (data.displayPhoneNumber) setDisplayPhone(data.displayPhoneNumber);
             if (data.verifiedName) setVerifiedName(data.verifiedName);
@@ -224,9 +232,8 @@ export default function IntegrationsPage() {
           setPhoneNumberId(data.phoneNumberId || "");
           setWabaId(data.wabaId || "");
           setHasServerToken(Boolean(data.hasAccessToken));
-          if (data.appId) setAppId(data.appId);
+          if (data.appId) setAppId(String(data.appId).trim());
           setConfigId(data.configId ? String(data.configId).trim() : null);
-          if (data.apiVersion) setApiVersion(data.apiVersion);
           if (data.businessName) setBusinessName(data.businessName);
           if (data.displayPhoneNumber) setDisplayPhone(data.displayPhoneNumber);
           if (data.verifiedName) setVerifiedName(data.verifiedName);
@@ -239,23 +246,31 @@ export default function IntegrationsPage() {
     }
   };
 
-  const handleLaunchEmbeddedSignup = async () => {
-    if (!isEmbeddedSignupConfigured || !configId) {
+  const handleLaunchEmbeddedSignup = async (overrideReplaceExisting?: boolean) => {
+    if (signupInFlightRef.current) {
+      return;
+    }
+
+    if (!isEmbeddedSignupConfigured || !configId || !appId) {
       setSignupError(
         "WhatsApp connection setup is currently unavailable. Please contact your workspace administrator or try again later."
       );
       return;
     }
 
+    signupInFlightRef.current = true;
     setIsLaunchingSignup(true);
     setSignupError(null);
     setSignupSuccess(null);
+    setNeedsReplaceConfirmation(false);
+
+    const shouldReplaceExisting =
+      overrideReplaceExisting === true || replaceExistingArmed;
 
     try {
       const signupResult = await launchWhatsAppSignup({
         appId,
         configId,
-        version: apiVersion,
       });
 
       if (!signupResult?.code) {
@@ -271,6 +286,7 @@ export default function IntegrationsPage() {
           phoneNumberId: signupResult.phoneNumberId,
           sessionInfo: signupResult.sessionInfo,
           event: signupResult.event,
+          replaceExisting: shouldReplaceExisting,
           environment: "production",
         }),
       });
@@ -278,8 +294,13 @@ export default function IntegrationsPage() {
       const data = await res.json();
 
       if (!res.ok || !data.success) {
+        if (data.code === "EXISTING_CONNECTION_CONFLICT" || data.requiresConfirmation) {
+          setNeedsReplaceConfirmation(true);
+        }
         setSignupError(data.error || "Failed to persist WhatsApp connection.");
       } else {
+        setReplaceExistingArmed(false);
+        setNeedsReplaceConfirmation(false);
         setSignupSuccess(data);
         setIsConfigured(true);
         if (data.wabaId) setWabaId(data.wabaId);
@@ -295,6 +316,7 @@ export default function IntegrationsPage() {
       const msg = err instanceof Error ? err.message : "Connection Failed.";
       setSignupError(msg);
     } finally {
+      signupInFlightRef.current = false;
       setIsLaunchingSignup(false);
     }
   };
@@ -496,7 +518,7 @@ export default function IntegrationsPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={handleLaunchEmbeddedSignup}
+                        onClick={() => handleLaunchEmbeddedSignup()}
                         disabled={isLaunchingSignup || !isEmbeddedSignupConfigured}
                         title={
                           !isEmbeddedSignupConfigured
@@ -544,9 +566,26 @@ export default function IntegrationsPage() {
                   )}
 
                   {signupError && (
-                    <div className="mt-4 p-3.5 rounded-xl text-xs bg-red-50 text-red-900 dark:bg-red-950/40 dark:text-red-300 border border-red-200 dark:border-red-900/60 flex items-start gap-2">
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-                      <span>{signupError}</span>
+                    <div className="mt-4 p-3.5 rounded-xl text-xs bg-red-50 text-red-900 dark:bg-red-950/40 dark:text-red-300 border border-red-200 dark:border-red-900/60 flex flex-col gap-2">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                        <span>{signupError}</span>
+                      </div>
+                      {needsReplaceConfirmation && (
+                        <div className="pl-6 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isLaunchingSignup}
+                            onClick={() => {
+                              setReplaceExistingArmed(true);
+                              handleLaunchEmbeddedSignup(true);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            Replace Existing Connection
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -556,9 +595,10 @@ export default function IntegrationsPage() {
                       <div>
                         <strong>WhatsApp Connected</strong>
                         <p className="mt-0.5">
-                          {signupSuccess.isCoexistence
-                            ? "Your WhatsApp Business Account and mobile app are now linked and synced with Wafilow."
-                            : "Your WhatsApp Business Account and phone number have been saved to your workspace."}
+                          {signupSuccess.message ||
+                            (signupSuccess.isCoexistence
+                              ? "WhatsApp Business Account connected. Coexistence onboarding event recorded — mobile app & history sync will activate once Meta delivers webhook sync events (smb_message_echoes / smb_app_state_sync / history)."
+                              : "Your WhatsApp Business Account and phone number have been saved to your workspace.")}
                         </p>
                       </div>
                     </div>
@@ -822,7 +862,7 @@ export default function IntegrationsPage() {
                   <div className="pt-2 flex items-center justify-between">
                     <button
                       type="button"
-                      onClick={handleLaunchEmbeddedSignup}
+                      onClick={() => handleLaunchEmbeddedSignup()}
                       disabled={isLaunchingSignup || !isEmbeddedSignupConfigured}
                       title={
                         !isEmbeddedSignupConfigured

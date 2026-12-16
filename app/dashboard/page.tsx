@@ -19,7 +19,32 @@ import {
   Clock,
   CreditCard,
   ShieldAlert,
+  CalendarClock,
 } from "lucide-react";
+
+interface CrmUpcomingAgendaItem {
+  id: string;
+  kind: "reminder" | "scheduled_message";
+  title: string;
+  dueAt: string;
+  timezone: string;
+  status: string;
+  contactId: string | null;
+  contactName: string;
+  contactPhone: string;
+}
+
+interface CrmDashboardMetrics {
+  totalContacts: number;
+  newLeads: number;
+  interestedLeads: number;
+  convertedCustomers: number;
+  followUpsDueToday: number;
+  overdueFollowUps: number;
+  upcomingAppointments: number;
+  followUpMessagesSent: number;
+  upcomingAgenda: CrmUpcomingAgendaItem[];
+}
 
 interface DashboardStats {
   totalMessages: number;
@@ -85,6 +110,7 @@ interface DashboardSubscriptionInfo {
 export default function DashboardPage() {
   const [environment, setEnvironment] = useState<"production" | "sandbox">("production");
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [crmMetrics, setCrmMetrics] = useState<CrmDashboardMetrics | null>(null);
   const [recentInquiries, setRecentInquiries] = useState<RecentInquiry[]>([]);
   const [metaConfig, setMetaConfig] = useState<MetaConfigInfo | null>(null);
   const [subscription, setSubscription] = useState<DashboardSubscriptionInfo | null>(null);
@@ -98,6 +124,7 @@ export default function DashboardPage() {
         const data = await res.json();
         if (data.success) {
           setStats(data.stats);
+          setCrmMetrics(data.crm || null);
           setRecentInquiries(data.recentInquiries || []);
           setMetaConfig(data.metaConfig || null);
           setSubscription(data.subscription || null);
@@ -120,6 +147,7 @@ export default function DashboardPage() {
           const data = await res.json();
           if (!ignore && data.success) {
             setStats(data.stats);
+            setCrmMetrics(data.crm || null);
             setRecentInquiries(data.recentInquiries || []);
             setMetaConfig(data.metaConfig || null);
             setSubscription(data.subscription || null);
@@ -467,6 +495,100 @@ export default function DashboardPage() {
             </div>
           </div>
         </div>
+
+        {/* CRM & Follow-up Overview */}
+        {crmMetrics && (
+          <div className="p-5 sm:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0c1220] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CalendarClock className="w-4 h-4 text-[#5938F5]" />
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  CRM Pipeline &amp; Follow-up Agenda
+                </h2>
+              </div>
+              <div className="flex items-center gap-3 text-xs font-semibold">
+                <Link href="/contacts" className="text-slate-600 dark:text-slate-300 hover:text-[#5938F5]">
+                  Open CRM →
+                </Link>
+                <Link href="/reminders" className="text-[#5938F5] hover:underline">
+                  Manage Reminders →
+                </Link>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+              {[
+                ["Total Contacts", crmMetrics.totalContacts],
+                ["New Leads", crmMetrics.newLeads],
+                ["Interested", crmMetrics.interestedLeads],
+                ["Converted", crmMetrics.convertedCustomers],
+                ["Due Today", crmMetrics.followUpsDueToday],
+                ["Overdue", crmMetrics.overdueFollowUps],
+                ["Appointments", crmMetrics.upcomingAppointments],
+                ["Follow-ups Sent", crmMetrics.followUpMessagesSent],
+              ].map(([label, value]) => (
+                <div
+                  key={String(label)}
+                  className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40"
+                >
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                    {label}
+                  </div>
+                  <div
+                    className={`text-lg font-bold tabular-nums mt-0.5 ${
+                      label === "Overdue" && Number(value) > 0
+                        ? "text-rose-600 dark:text-rose-400"
+                        : "text-slate-900 dark:text-white"
+                    }`}
+                  >
+                    {value}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {crmMetrics.upcomingAgenda.length > 0 && (
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                <div className="text-xs font-semibold text-slate-500">Upcoming Agenda</div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {crmMetrics.upcomingAgenda.slice(0, 6).map((item) => (
+                    <Link
+                      key={item.id}
+                      href={
+                        item.contactId
+                          ? `/inbox?contactId=${item.contactId}&environment=${environment}`
+                          : "/reminders"
+                      }
+                      className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-[#5938F5]/50 flex items-center justify-between gap-3 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {item.title}
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {item.contactName} ({item.contactPhone})
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0 tabular-nums">
+                        <div className="text-[11px] font-semibold text-[#5938F5]">
+                          {new Date(item.dueAt).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </div>
+                        <div className="text-[10px] uppercase text-slate-400">
+                          {item.kind === "reminder" ? "Reminder" : "Scheduled WA"}
+                        </div>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Quick Operations & Recent Inquiries Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

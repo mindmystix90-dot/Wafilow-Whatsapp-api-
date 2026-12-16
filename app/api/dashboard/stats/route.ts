@@ -167,6 +167,99 @@ export async function GET(req: NextRequest) {
       };
     });
 
+    const now = new Date();
+    const todayEnd = new Date(now);
+    todayEnd.setHours(23, 59, 59, 999);
+
+    const [
+      leadStatusGroups,
+      followUpsDueToday,
+      overdueFollowUps,
+      upcomingAppointments,
+      followUpMessagesSent,
+      upcomingAgenda,
+    ] = await Promise.all([
+      prisma.contact
+        .groupBy({
+          by: ["leadStatus"],
+          where: contactOrgFilter,
+          _count: { _all: true },
+        })
+        .catch(() => []),
+      prisma.reminder
+        .count({
+          where: {
+            organizationId: orgId,
+            environment,
+            status: { in: ["pending", "due", "snoozed"] },
+            dueAt: { gte: now, lte: todayEnd },
+          },
+        })
+        .catch(() => 0),
+      prisma.reminder
+        .count({
+          where: {
+            organizationId: orgId,
+            environment,
+            status: { in: ["pending", "due", "snoozed"] },
+            dueAt: { lt: now },
+          },
+        })
+        .catch(() => 0),
+      prisma.reminder
+        .count({
+          where: {
+            organizationId: orgId,
+            environment,
+            reminderType: "appointment_reminder",
+            status: { in: ["pending", "due", "snoozed"] },
+            dueAt: { gte: now },
+          },
+        })
+        .catch(() => 0),
+      prisma.scheduledMessage
+        .count({
+          where: {
+            organizationId: orgId,
+            environment,
+            status: { in: ["sent", "delivered", "read"] },
+          },
+        })
+        .catch(() => 0),
+      prisma.reminder
+        .findMany({
+          where: {
+            organizationId: orgId,
+            environment,
+            status: { in: ["pending", "due", "snoozed"] },
+          },
+          select: {
+            id: true,
+            title: true,
+            dueAt: true,
+            scheduledDate: true,
+            scheduledTime: true,
+            timezone: true,
+            reminderType: true,
+            status: true,
+            contact: { select: { id: true, name: true, phoneNumber: true } },
+          },
+          orderBy: { dueAt: "asc" },
+          take: 5,
+        })
+        .catch(() => []),
+    ]);
+
+    let newLeads = 0;
+    let interestedLeads = 0;
+    let convertedCustomers = 0;
+    for (const row of leadStatusGroups) {
+      const cnt = row._count?._all ?? 0;
+      if (row.leadStatus === "new") newLeads += cnt;
+      if (row.leadStatus === "interested") interestedLeads += cnt;
+      if (row.leadStatus === "converted") convertedCustomers += cnt;
+    }
+
     return NextResponse.json({
       success: true,
       environment,
@@ -183,6 +276,17 @@ export async function GET(req: NextRequest) {
         openConversations,
         deliveryRate,
         readRate,
+      },
+      crm: {
+        totalContacts,
+        newLeads,
+        interestedLeads,
+        convertedCustomers,
+        followUpsDueToday,
+        overdueFollowUps,
+        upcomingAppointments,
+        followUpMessagesSent,
+        upcomingAgenda,
       },
       recentInquiries,
       subscription: billingSummary

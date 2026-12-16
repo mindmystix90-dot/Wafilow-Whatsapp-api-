@@ -15,12 +15,13 @@ import { executeSecureLogout } from "../lib/client-logout";
 const ROOT = process.cwd();
 
 test("Wafilow Navigation, Responsive Drawer, and Logout Regression Suite", async (t) => {
-  await t.test("1. Preserves all 14 required customer navigation destinations", () => {
+  await t.test("1. Preserves all 15 required customer navigation destinations", () => {
     const items = getCustomerNavItems();
     const expected: Array<[string, string]> = [
       ["Dashboard", "/dashboard"],
       ["Live Inbox", "/inbox"],
       ["Contacts", "/contacts"],
+      ["Reminders", "/reminders"],
       ["Templates", "/templates"],
       ["Broadcasts", "/campaigns"],
       ["Automations", "/automations"],

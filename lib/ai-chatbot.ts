@@ -358,7 +358,7 @@ async function sendAndPersistChatbotReply(params: {
   messageId?: string;
   error?: string;
 }> {
-  const windowStatus = calculateCustomerWindow(params.lastInboundTimestamp);
+  const windowStatus = calculateCustomerWindow(params.lastInboundTimestamp, params.now);
 
   if (!windowStatus.isOpen) {
     // WhatsApp 24-hour customer service window policy enforcement:
@@ -599,7 +599,7 @@ export async function handleInboundChatbotMessage(
   }
 
   // 7. Enforce 24-hour WhatsApp window BEFORE calling AI provider if closed & no template
-  const windowCheck = calculateCustomerWindow(lastInboundTimestamp);
+  const windowCheck = calculateCustomerWindow(lastInboundTimestamp, now);
   if (!windowCheck.isOpen) {
     recordProcessedWamId(dedupeKey);
     const outsideResult = await sendAndPersistChatbotReply({

@@ -1291,5 +1291,17 @@ export async function processWebhookStatusUpdate(
     select: { id: true, status: true },
   });
 
+  if (db?.scheduledMessage?.updateMany) {
+    await db.scheduledMessage
+      .updateMany({
+        where: { wamId, organizationId: orgId },
+        data: {
+          status: newStatus,
+          ...(errorMessage ? { errorMessage } : {}),
+        },
+      })
+      .catch(() => {});
+  }
+
   return { updated: true };
 }

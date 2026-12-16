@@ -1,43 +1,93 @@
 "use client";
 
-import { parseEmbeddedSignupSession } from "@/lib/embedded-signup";
+import {
+  extractEmbeddedSignupPayload,
+  isVerifiedMetaOrigin,
+  ParsedEmbeddedSignupSession,
+  parseEmbeddedSignupSession,
+} from "@/lib/embedded-signup";
 
 /**
- * Facebook JavaScript SDK Loader and Meta Embedded Signup Handler
- * Strictly adheres to client-side security: NEVER exposes tokens, secrets, or codes.
+ * Facebook JavaScript SDK Loader and Meta WhatsApp Embedded Signup v5 Handler
  *
- * Uses Meta Embedded Signup v5 (`extras: { version: "v5", setup: {} }`) with Business App
- * Coexistence enabled by default while preserving v4 payload fallback.
+ * Strictly adheres to client-side security:
+ * - NEVER hardcodes Meta secrets or exposes authorization codes / access tokens in logs.
+ * - Initializes FB SDK at most once (`fbInitCompleted` + active promise lock).
+ * - Launches `FB.login` with Embedded Signup v5 (`extras: { version: "v5", setup: {} }`),
+ *   omitting legacy `sessionInfoVersion` and `featureType`.
+ * - Verifies `postMessage` origin, structure, optional v5 fields, CANCEL/ERROR states,
+ *   and prevents duplicate completion processing.
  */
+
+export const DEFAULT_FB_SDK_GRAPH_VERSION = "v22.0";
 
 let sdkPromise: Promise<void> | null = null;
 let fbInitCompleted = false;
+let fbInitializedAppId: string | null = null;
 
-export { parseEmbeddedSignupSession };
+export { parseEmbeddedSignupSession, isVerifiedMetaOrigin };
 
 /**
- * Loads and initializes the Facebook JavaScript SDK in Next.js/browser environment.
+ * Test-only reset for unit tests inspecting single-initialization guards.
+ */
+export function resetFacebookSdkStateForTest() {
+  sdkPromise = null;
+  fbInitCompleted = false;
+  fbInitializedAppId = null;
+}
+
+/**
+ * Builds canonical Meta Facebook JavaScript SDK `FB.init` configuration.
+ */
+export function buildFacebookInitOptions(
+  appId?: string | null,
+  version: string = DEFAULT_FB_SDK_GRAPH_VERSION
+): FbInitOptions {
+  const cleanAppId = typeof appId === "string" ? appId.trim() : "";
+  if (!cleanAppId) {
+    throw new Error("Meta App ID (META_APP_ID) is not configured.");
+  }
+  const cleanVersion =
+    typeof version === "string" && /^v\d+\.\d+$/.test(version.trim())
+      ? version.trim()
+      : DEFAULT_FB_SDK_GRAPH_VERSION;
+
+  return {
+    appId: cleanAppId,
+    autoLogAppEvents: true,
+    xfbml: true,
+    version: cleanVersion,
+  };
+}
+
+function initFacebookSdkOnce(appId: string, version: string) {
+  if (typeof window === "undefined" || !window.FB) return;
+  if (fbInitCompleted && fbInitializedAppId === appId) {
+    return;
+  }
+  const initOpts = buildFacebookInitOptions(appId, version);
+  window.FB.init(initOpts);
+  fbInitCompleted = true;
+  fbInitializedAppId = appId;
+}
+
+/**
+ * Loads and initializes the Facebook JavaScript SDK once in a browser environment.
  */
 export function loadFacebookSdk(
-  appId: string = "3356483501181888",
-  version: string = "v24.0"
+  appId?: string | null,
+  version: string = DEFAULT_FB_SDK_GRAPH_VERSION
 ): Promise<void> {
   if (typeof window === "undefined") {
     return Promise.resolve();
   }
 
+  const initOpts = buildFacebookInitOptions(appId, version);
+  const cleanAppId = initOpts.appId!;
+  const cleanVersion = initOpts.version!;
+
   if (window.FB) {
-    try {
-      window.FB.init({
-        appId,
-        cookie: true,
-        xfbml: false,
-        version,
-      });
-      fbInitCompleted = true;
-    } catch {
-      // Re-init guard
-    }
+    initFacebookSdkOnce(cleanAppId, cleanVersion);
     return Promise.resolve();
   }
 
@@ -48,15 +98,10 @@ export function loadFacebookSdk(
   sdkPromise = new Promise<void>((resolve, reject) => {
     window.fbAsyncInit = function () {
       try {
-        window.FB?.init({
-          appId,
-          cookie: true,
-          xfbml: false,
-          version,
-        });
-        fbInitCompleted = true;
+        initFacebookSdkOnce(cleanAppId, cleanVersion);
         resolve();
       } catch (err) {
+        sdkPromise = null;
         reject(err);
       }
     };
@@ -64,34 +109,20 @@ export function loadFacebookSdk(
     const existingScript = document.getElementById("facebook-jssdk");
     if (existingScript) {
       if (window.FB) {
-        try {
-          window.FB.init({
-            appId,
-            cookie: true,
-            xfbml: false,
-            version,
-          });
-          fbInitCompleted = true;
-        } catch {
-          // Re-init guard
-        }
+        initFacebookSdkOnce(cleanAppId, cleanVersion);
         resolve();
       } else {
         existingScript.addEventListener("load", () => {
-          if (window.FB) {
-            try {
-              window.FB.init({
-                appId,
-                cookie: true,
-                xfbml: false,
-                version,
-              });
-              fbInitCompleted = true;
-            } catch {
-              // Re-init guard
-            }
-          }
+          initFacebookSdkOnce(cleanAppId, cleanVersion);
           resolve();
+        });
+        existingScript.addEventListener("error", () => {
+          sdkPromise = null;
+          reject(
+            new Error(
+              "Failed to load Meta Facebook JavaScript SDK. Please check your internet connection or browser blockers."
+            )
+          );
         });
       }
       return;
@@ -122,6 +153,7 @@ export interface EmbeddedSignupResult {
   code: string;
   wabaId?: string;
   phoneNumberId?: string;
+  businessId?: string;
   primaryWaacId?: string;
   messagingAccountIds?: string[];
   primaryWaacIds?: string[];
@@ -132,10 +164,9 @@ export interface EmbeddedSignupResult {
 }
 
 /**
- * Builds Meta WhatsApp Embedded Signup v5 FB.login options.
- * - Uses extras.version = "v5" with empty setup object per Meta v5 docs.
- * - Omits legacy sessionInfoVersion ("3") and featureType ("whatsapp_business_app_onboarding"),
- *   which are ignored/superseded in v5 (Business App onboarding is enabled by default in v5).
+ * Builds Meta WhatsApp Embedded Signup v5 `FB.login` options.
+ * - Explicitly sets `extras.version = "v5"` with `setup: {}` (Coexistence enabled by default in v5).
+ * - Omits legacy `sessionInfoVersion` ("3") and `featureType` ("whatsapp_business_app_onboarding").
  */
 export function buildEmbeddedSignupLoginOptions(
   configId?: string | null
@@ -157,18 +188,120 @@ export function buildEmbeddedSignupLoginOptions(
   };
 }
 
+export interface EmbeddedSignupMessageHandleResult {
+  accepted: boolean;
+  ignoredReason?: "untrusted_origin" | "invalid_payload" | "duplicate_completion";
+  parsed?: ParsedEmbeddedSignupSession;
+}
+
 /**
- * Launches Meta WhatsApp Embedded Signup flow with Business App Coexistence support.
- * - Captures WA_EMBEDDED_SIGNUP postMessage events from verified Meta origins.
- * - Parses v5 fields (messaging_account_ids, primary_waac_ids, is_on_biz_app) + v4 fallback.
- * - Sends raw sessionInfo alongside code to the server for strict server-side verification.
+ * Stateful tracker for `WA_EMBEDDED_SIGNUP` window `message` events during a single signup flow.
+ * Prevents duplicate completion event processing, preserves partial optional v5 fields,
+ * and enforces explicit CANCEL / ERROR state detection.
+ */
+export function createEmbeddedSignupSessionTracker() {
+  let capturedSessionInfo: Record<string, unknown> = {};
+  let capturedEvent: string | undefined;
+  let isCancelled = false;
+  let cancelStep: string | undefined;
+  let metaErrorMessage: string | null = null;
+  let hasTerminalCompletion = false;
+  const seenCompletionFingerprints = new Set<string>();
+  let duplicateCompletionCount = 0;
+
+  return {
+    processMessage(origin: string, rawData: unknown): EmbeddedSignupMessageHandleResult {
+      if (!isVerifiedMetaOrigin(origin)) {
+        return { accepted: false, ignoredReason: "untrusted_origin" };
+      }
+
+      const payload = extractEmbeddedSignupPayload(rawData);
+      if (!payload) {
+        return { accepted: false, ignoredReason: "invalid_payload" };
+      }
+
+      const parsed = parseEmbeddedSignupSession(payload);
+
+      if (parsed.status === "cancelled") {
+        isCancelled = true;
+        cancelStep = parsed.currentStep;
+        capturedEvent = parsed.event || "CANCEL";
+        return { accepted: true, parsed };
+      }
+
+      if (parsed.status === "error") {
+        metaErrorMessage =
+          parsed.errorMessage || "Meta returned an error during WhatsApp onboarding.";
+        capturedEvent = parsed.event || "ERROR";
+        return { accepted: true, parsed };
+      }
+
+      // Guard against duplicate completion events in the same popup session
+      if (parsed.status === "completed") {
+        if (hasTerminalCompletion || seenCompletionFingerprints.has(parsed.fingerprint)) {
+          duplicateCompletionCount += 1;
+          return {
+            accepted: false,
+            ignoredReason: "duplicate_completion",
+            parsed,
+          };
+        }
+        hasTerminalCompletion = true;
+        seenCompletionFingerprints.add(parsed.fingerprint);
+      }
+
+      const prevData =
+        capturedSessionInfo.data &&
+        typeof capturedSessionInfo.data === "object" &&
+        !Array.isArray(capturedSessionInfo.data)
+          ? (capturedSessionInfo.data as Record<string, unknown>)
+          : {};
+      const nextData =
+        payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+          ? (payload.data as Record<string, unknown>)
+          : {};
+
+      capturedSessionInfo = {
+        ...capturedSessionInfo,
+        ...payload,
+        data: { ...prevData, ...nextData },
+      };
+
+      if (parsed.event) {
+        capturedEvent = parsed.event;
+      }
+
+      return { accepted: true, parsed };
+    },
+
+    getState() {
+      const parsed = parseEmbeddedSignupSession(capturedSessionInfo, capturedEvent);
+      return {
+        capturedSessionInfo,
+        capturedEvent,
+        isCancelled,
+        cancelStep,
+        metaErrorMessage,
+        hasTerminalCompletion,
+        duplicateCompletionCount,
+        parsed,
+      };
+    },
+  };
+}
+
+/**
+ * Launches Meta WhatsApp Embedded Signup v5 flow.
+ * - Initializes FB SDK once (`version = "v22.0"` default) with `autoLogAppEvents: true` & `xfbml: true`.
+ * - Launches `FB.login` with v5 `extras` (`version: "v5", setup: {}`).
+ * - Captures `WA_EMBEDDED_SIGNUP` events with origin validation & duplicate completion guard.
  */
 export async function launchEmbeddedSignup({
-  appId = "3356483501181888",
+  appId,
   configId,
-  version = "v24.0",
+  version = DEFAULT_FB_SDK_GRAPH_VERSION,
 }: {
-  appId?: string;
+  appId?: string | null;
   configId?: string | null;
   version?: string;
 } = {}): Promise<EmbeddedSignupResult> {
@@ -176,7 +309,8 @@ export async function launchEmbeddedSignup({
     throw new Error("Embedded Signup can only be launched in a browser environment.");
   }
 
-  // Validate server-provided configuration ID fail-closed before initializing Meta SDK
+  // Validate server-provided App ID & Config ID fail-closed before initializing Meta SDK
+  buildFacebookInitOptions(appId, version);
   const loginOptions = buildEmbeddedSignupLoginOptions(configId);
 
   const ALLOWED_HOSTS = new Set([
@@ -187,7 +321,6 @@ export async function launchEmbeddedSignup({
   ]);
 
   if (
-    typeof window !== "undefined" &&
     window.location.hostname.endsWith(".vercel.app") &&
     !ALLOWED_HOSTS.has(window.location.hostname) &&
     process.env.NEXT_PUBLIC_DISABLE_CANONICAL_REDIRECT !== "true"
@@ -204,80 +337,62 @@ export async function launchEmbeddedSignup({
   }
 
   return new Promise<EmbeddedSignupResult>((resolve, reject) => {
-    let capturedSessionInfo: Record<string, unknown> = {};
-    let capturedEvent: string | undefined;
-    let isCancelled = false;
-    let metaErrorMessage: string | null = null;
+    const tracker = createEmbeddedSignupSessionTracker();
+    let settled = false;
+
+    const cleanup = () => {
+      window.removeEventListener("message", sessionMessageListener);
+    };
+
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const settleResolve = (res: EmbeddedSignupResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(res);
+    };
 
     const sessionMessageListener = (event: MessageEvent) => {
-      if (
-        event.origin !== "https://www.facebook.com" &&
-        event.origin !== "https://web.facebook.com"
-      ) {
-        return;
-      }
-
-      try {
-        const payload = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
-        if (payload && payload.type === "WA_EMBEDDED_SIGNUP") {
-          const prevData =
-            capturedSessionInfo.data && typeof capturedSessionInfo.data === "object"
-              ? (capturedSessionInfo.data as Record<string, unknown>)
-              : {};
-          const nextData =
-            payload.data && typeof payload.data === "object"
-              ? (payload.data as Record<string, unknown>)
-              : {};
-
-          capturedSessionInfo = {
-            ...capturedSessionInfo,
-            ...payload,
-            data: { ...prevData, ...nextData },
-          };
-
-          if (typeof payload.event === "string") {
-            capturedEvent = payload.event;
-          }
-
-          if (payload.event === "CANCEL") {
-            isCancelled = true;
-          } else if (payload.event === "ERROR") {
-            metaErrorMessage =
-              payload.data?.error_message ||
-              payload.data?.message ||
-              "Meta returned an error during WhatsApp onboarding.";
-          }
-        }
-      } catch {
-        // Ignore unparseable postMessages
-      }
+      tracker.processMessage(event.origin, event.data);
     };
 
     window.addEventListener("message", sessionMessageListener);
 
     const FB = window.FB;
     if (!FB) {
-      window.removeEventListener("message", sessionMessageListener);
-      reject(new Error("Facebook JavaScript SDK failed to initialize."));
+      settleReject(new Error("Facebook JavaScript SDK failed to initialize."));
       return;
     }
 
     const fbLoginCallback = (response: FbResponse) => {
-      window.removeEventListener("message", sessionMessageListener);
+      if (settled) return;
+      const state = tracker.getState();
 
-      if (isCancelled) {
-        reject(new Error("WhatsApp onboarding was cancelled by the user."));
+      if (state.isCancelled) {
+        settleReject(
+          new Error(
+            state.cancelStep
+              ? `WhatsApp onboarding was cancelled by the user at step: ${state.cancelStep}.`
+              : "WhatsApp onboarding was cancelled by the user."
+          )
+        );
         return;
       }
 
-      if (metaErrorMessage) {
-        reject(new Error(metaErrorMessage));
+      if (state.metaErrorMessage) {
+        settleReject(new Error(state.metaErrorMessage));
         return;
       }
 
       const code = response?.authResponse?.code;
-      if (!code) {
-        reject(
+      if (!code || typeof code !== "string" || !code.trim()) {
+        settleReject(
           new Error(
             "Meta authorization was closed or cancelled. No temporary authorization code was returned."
           )
@@ -285,31 +400,38 @@ export async function launchEmbeddedSignup({
         return;
       }
 
-      const parsed = parseEmbeddedSignupSession(capturedSessionInfo, capturedEvent);
+      const parsed = state.parsed;
 
-      resolve({
+      settleResolve({
         code,
         wabaId: parsed.wabaId,
         phoneNumberId: parsed.phoneNumberId,
+        businessId: parsed.businessId,
         primaryWaacId: parsed.primaryWaacId,
         messagingAccountIds: parsed.messagingAccountIds,
         primaryWaacIds: parsed.primaryWaacIds,
         isOnBizApp: parsed.isOnBizApp,
-        sessionInfo: capturedSessionInfo,
+        sessionInfo: state.capturedSessionInfo,
         event: parsed.event,
         isCoexistence: parsed.isCoexistenceSession,
       });
     };
 
     if (process.env.NODE_ENV !== "production") {
-      console.debug("[Embedded Signup] Launching Meta login flow", {
+      console.debug("[Embedded Signup] Launching Meta v5 login flow", {
         fbInitCompleted,
         configId: loginOptions.config_id,
         sdkVersion: version,
       });
     }
 
-    FB.login(fbLoginCallback, loginOptions);
+    try {
+      FB.login(fbLoginCallback, loginOptions);
+    } catch (err) {
+      settleReject(
+        err instanceof Error ? err : new Error("Failed to open Meta Embedded Signup dialog.")
+      );
+    }
   });
 }
 

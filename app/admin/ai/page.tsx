@@ -14,11 +14,14 @@ import {
   KeyRound,
   Activity,
   Trash2,
+  Globe,
 } from "lucide-react";
+
+type ProviderId = "gemini" | "openai" | "custom";
 
 interface SupportedModel {
   id: string;
-  provider: "gemini" | "openai";
+  provider: ProviderId;
   label: string;
   description: string;
 }
@@ -27,6 +30,18 @@ interface CredentialStatus {
   configured: boolean;
   source: "encrypted_db" | "environment" | "none";
   maskedIndicator: string | null;
+}
+
+interface CustomProviderSummary {
+  enabled: boolean;
+  displayName: string;
+  baseUrl: string;
+  chatCompletionsUrl: string;
+  modelId: string;
+  organizationId: string;
+  baseUrlValid: boolean;
+  modelValid: boolean;
+  validationError: string | null;
 }
 
 interface OrgAIRow {
@@ -51,14 +66,16 @@ interface AdminAIData {
   globalEnabled: boolean;
   centralConfig: {
     globalEnabled: boolean;
-    provider: "gemini" | "openai";
+    provider: ProviderId;
     model: string;
     modelValid: boolean;
     modelValidationError: string | null;
     globalMonthlySpendLimitUsd: number;
+    globalMonthlyRequestLimit: number;
     globalRateLimitPerMin: number;
     encryptionKeyConfigured: boolean;
-    credentials: Record<"gemini" | "openai", CredentialStatus>;
+    credentials: Record<ProviderId, CredentialStatus>;
+    customProvider: CustomProviderSummary;
     supportedModels: SupportedModel[];
   };
   aggregate: {
@@ -66,7 +83,11 @@ interface AdminAIData {
     totalFailedRequests: number;
     totalTokens: number;
     totalEstimatedCostUsd: number;
-    providerTotals: Record<string, { requests: number; tokens: number; costUsd: number }>;
+    hasUnpricedUsage?: boolean;
+    providerTotals: Record<
+      string,
+      { requests: number; tokens: number; costUsd: number; costAvailable?: boolean }
+    >;
   };
   organizations: OrgAIRow[];
 }
@@ -77,17 +98,27 @@ export default function SuperAdminAIControlPage() {
   const [togglingGlobal, setTogglingGlobal] = useState(false);
 
   // Central Provider & Limits Draft
-  const [centralProvider, setCentralProvider] = useState<"gemini" | "openai">("gemini");
+  const [centralProvider, setCentralProvider] = useState<ProviderId>("gemini");
   const [centralModel, setCentralModel] = useState("gemini-4-hydrogen");
   const [globalSpendLimit, setGlobalSpendLimit] = useState(100);
+  const [globalRequestLimit, setGlobalRequestLimit] = useState(50000);
   const [globalRateLimit, setGlobalRateLimit] = useState(120);
   const [savingCentral, setSavingCentral] = useState(false);
 
+  // Custom OpenAI-Compatible / FreeAPI LM Configuration Draft
+  const [customDisplayName, setCustomDisplayName] = useState("FreeAPI LM");
+  const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [customModelId, setCustomModelId] = useState("");
+  const [customOrgId, setCustomOrgId] = useState("");
+  const [customApiKeyInput, setCustomApiKeyInput] = useState("");
+  const [customEnabled, setCustomEnabled] = useState(false);
+  const [savingCustom, setSavingCustom] = useState(false);
+
   // Write-only Credential Input (NEVER prefilled, immediately cleared on save)
-  const [credProvider, setCredProvider] = useState<"gemini" | "openai">("gemini");
+  const [credProvider, setCredProvider] = useState<ProviderId>("gemini");
   const [credInput, setCredInput] = useState("");
   const [savingCred, setSavingCred] = useState(false);
-  const [clearingCred, setClearingCred] = useState<"gemini" | "openai" | null>(null);
+  const [clearingCred, setClearingCred] = useState<ProviderId | null>(null);
 
   // Connection Test Result (ONLY pass/fail, latency, safe error category)
   const [testingConn, setTestingConn] = useState(false);
@@ -117,11 +148,22 @@ export default function SuperAdminAIControlPage() {
         setError(json?.error || "Unable to load Super Admin AI controls.");
       } else {
         setData(json);
-        setCentralProvider(json.centralConfig.provider || "gemini");
+        const prov = (json.centralConfig.provider || "gemini") as ProviderId;
+        setCentralProvider(prov);
         setCentralModel(json.centralConfig.model || "gemini-4-hydrogen");
         setGlobalSpendLimit(json.centralConfig.globalMonthlySpendLimitUsd ?? 100);
+        setGlobalRequestLimit(json.centralConfig.globalMonthlyRequestLimit ?? 50000);
         setGlobalRateLimit(json.centralConfig.globalRateLimitPerMin ?? 120);
-        setCredProvider(json.centralConfig.provider || "gemini");
+        setCredProvider(prov);
+
+        const custom = json.centralConfig.customProvider as CustomProviderSummary | undefined;
+        if (custom) {
+          setCustomDisplayName(custom.displayName || "FreeAPI LM");
+          setCustomBaseUrl(custom.baseUrl || "");
+          setCustomModelId(custom.modelId || "");
+          setCustomOrgId(custom.organizationId || "");
+          setCustomEnabled(Boolean(custom.enabled));
+        }
 
         const nextDrafts: Record<
           string,
@@ -191,8 +233,9 @@ export default function SuperAdminAIControlPage() {
         body: JSON.stringify({
           action: "update_central_config",
           provider: centralProvider,
-          model: centralModel,
+          model: centralProvider === "custom" ? customModelId : centralModel,
           globalMonthlySpendLimitUsd: Math.max(0, Number(globalSpendLimit) || 0),
+          globalMonthlyRequestLimit: Math.max(0, Math.floor(Number(globalRequestLimit) || 0)),
           globalRateLimitPerMin: Math.max(1, Math.floor(Number(globalRateLimit) || 120)),
         }),
       });
@@ -207,6 +250,61 @@ export default function SuperAdminAIControlPage() {
       setError("Network error updating central AI configuration.");
     } finally {
       setSavingCentral(false);
+    }
+  };
+
+  const handleSaveCustomProvider = async (setAsActive: boolean) => {
+    if (savingCustom) return;
+    setSavingCustom(true);
+    setError(null);
+    setNotice(null);
+    setTestResult(null);
+    const pendingKey = customApiKeyInput.trim();
+    try {
+      const res = await fetch("/api/admin/ai", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save_custom_provider",
+          displayName: customDisplayName,
+          baseUrl: customBaseUrl,
+          modelId: customModelId,
+          organizationId: customOrgId,
+          ...(pendingKey ? { apiKey: pendingKey } : {}),
+          enabled: setAsActive ? true : customEnabled,
+          setAsActive,
+        }),
+      });
+      // Immediately clear write-only API key from browser memory regardless of outcome
+      setCustomApiKeyInput("");
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        setError(json.error || "Failed to save custom AI provider configuration.");
+        if (typeof json.latencyMs === "number") {
+          setTestResult({
+            success: false,
+            latencyMs: json.latencyMs,
+            errorCategory: json.errorCategory || "provider_error",
+            message: json.error || "Connection verification failed.",
+          });
+        }
+      } else {
+        setNotice(json.message || "Custom AI provider configuration saved.");
+        if (typeof json.latencyMs === "number") {
+          setTestResult({
+            success: true,
+            latencyMs: json.latencyMs,
+            errorCategory: null,
+            message: json.message || "Verified and saved.",
+          });
+        }
+        await loadData();
+      }
+    } catch {
+      setCustomApiKeyInput("");
+      setError("Network error saving custom AI provider configuration.");
+    } finally {
+      setSavingCustom(false);
     }
   };
 
@@ -246,7 +344,7 @@ export default function SuperAdminAIControlPage() {
     }
   };
 
-  const handleClearCredential = async (provider: "gemini" | "openai") => {
+  const handleClearCredential = async (provider: ProviderId) => {
     if (clearingCred) return;
     setClearingCred(provider);
     setError(null);
@@ -261,9 +359,7 @@ export default function SuperAdminAIControlPage() {
       if (!res.ok || !json.success) {
         setError(json.error || "Failed to clear stored credential.");
       } else {
-        setNotice(
-          `Removed encrypted DB credential for ${provider.toUpperCase()}.`
-        );
+        setNotice(`Removed encrypted DB credential for ${provider.toUpperCase()}.`);
         await loadData();
       }
     } catch {
@@ -273,13 +369,32 @@ export default function SuperAdminAIControlPage() {
     }
   };
 
-  const handleTestConnection = async () => {
+  const handleTestConnection = async (mode: "active" | "custom_draft" = "active") => {
     if (testingConn) return;
     setTestingConn(true);
     setTestResult(null);
     setError(null);
     try {
-      const res = await fetch("/api/admin/ai", { method: "POST" });
+      const payload =
+        mode === "custom_draft"
+          ? {
+              provider: "custom" as const,
+              baseUrl: customBaseUrl.trim(),
+              modelId: customModelId.trim(),
+              organizationId: customOrgId.trim(),
+              ...(customApiKeyInput.trim() ? { apiKey: customApiKeyInput.trim() } : {}),
+            }
+          : undefined;
+
+      const res = await fetch("/api/admin/ai", {
+        method: "POST",
+        ...(payload
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            }
+          : {}),
+      });
       const json = await res.json();
       setTestResult({
         success: Boolean(json.success),
@@ -384,7 +499,7 @@ export default function SuperAdminAIControlPage() {
               <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                 <span>
-                  Invalid central model configuration: {data.centralConfig.modelValidationError} Select a supported model below and save.
+                  Invalid central model configuration: {data.centralConfig.modelValidationError} Select a valid configuration below and save.
                 </span>
               </div>
             )}
@@ -397,7 +512,7 @@ export default function SuperAdminAIControlPage() {
                   Global AI Kill Switch
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Defaults to OFF when unconfigured. All customer organizations inherit Wafilow&apos;s central AI configuration and never see provider names, models, or credentials.
+                  Defaults to OFF when unconfigured. All customer organizations inherit Wafilow&apos;s central AI configuration and never see provider names, endpoints, models, or credentials.
                 </p>
               </div>
               <button
@@ -435,39 +550,196 @@ export default function SuperAdminAIControlPage() {
                     <select
                       value={centralProvider}
                       onChange={(e) => {
-                        const nextProv = e.target.value as "gemini" | "openai";
+                        const nextProv = e.target.value as ProviderId;
                         setCentralProvider(nextProv);
-                        const firstModel = data.centralConfig.supportedModels.find(
-                          (m) => m.provider === nextProv
-                        );
-                        if (firstModel) setCentralModel(firstModel.id);
+                        setTestResult(null);
+                        if (nextProv !== "custom") {
+                          const firstModel = data.centralConfig.supportedModels.find(
+                            (m) => m.provider === nextProv
+                          );
+                          if (firstModel) setCentralModel(firstModel.id);
+                        }
                       }}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
                     >
                       <option value="gemini">Google Gemini</option>
                       <option value="openai">OpenAI</option>
+                      <option value="custom">FreeAPI LM (Custom OpenAI-Compatible)</option>
                     </select>
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Active Model</label>
-                    <select
-                      value={centralModel}
-                      onChange={(e) => setCentralModel(e.target.value)}
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
-                    >
-                      {modelsForSelectedProvider.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+
+                  {centralProvider !== "custom" ? (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Active Model</label>
+                      <select
+                        value={centralModel}
+                        onChange={(e) => setCentralModel(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
+                      >
+                        {modelsForSelectedProvider.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    <div className="flex items-end">
+                      <div className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-600">
+                        Status:{" "}
+                        <strong className={customEnabled ? "text-emerald-700" : "text-slate-700"}>
+                          {customEnabled ? "Enabled" : "Disabled"}
+                        </strong>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {centralProvider === "custom" && (
+                  <div className="p-4 rounded-xl border border-indigo-200/80 bg-indigo-50/40 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                        <Globe className="w-4 h-4 text-[#5938F5]" />
+                        FreeAPI LM / OpenAI-Compatible Endpoint Configuration
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={customEnabled}
+                          onChange={(e) => setCustomEnabled(e.target.checked)}
+                          className="w-4 h-4 accent-[#5938F5]"
+                        />
+                        Enable Provider
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Provider Display Name
+                        </label>
+                        <input
+                          type="text"
+                          value={customDisplayName}
+                          onChange={(e) => setCustomDisplayName(e.target.value)}
+                          placeholder="e.g. FreeAPI LM"
+                          maxLength={80}
+                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Model ID
+                        </label>
+                        <input
+                          type="text"
+                          value={customModelId}
+                          onChange={(e) => setCustomModelId(e.target.value)}
+                          placeholder="Enter provider model ID"
+                          maxLength={160}
+                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        API Base URL (HTTPS)
+                      </label>
+                      <input
+                        type="url"
+                        value={customBaseUrl}
+                        onChange={(e) => setCustomBaseUrl(e.target.value)}
+                        placeholder="https://provider-domain.example/v1"
+                        maxLength={512}
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white font-mono"
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Normalized automatically without duplicating <code className="font-mono">/v1</code> or <code className="font-mono">/chat/completions</code>. Internal/private network addresses are blocked.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          API Key (Write-Only)
+                        </label>
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          value={customApiKeyInput}
+                          onChange={(e) => setCustomApiKeyInput(e.target.value)}
+                          placeholder={
+                            data.centralConfig.credentials.custom?.configured
+                              ? `Stored (${data.centralConfig.credentials.custom.maskedIndicator || "configured"}) — enter to replace`
+                              : "Enter provider API key"
+                          }
+                          disabled={!data.centralConfig.encryptionKeyConfigured && !data.centralConfig.credentials.custom?.configured}
+                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Organization / Project ID (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={customOrgId}
+                          onChange={(e) => setCustomOrgId(e.target.value)}
+                          placeholder="Optional identifier"
+                          maxLength={120}
+                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleTestConnection("custom_draft")}
+                        disabled={testingConn || savingCustom}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold cursor-pointer"
+                      >
+                        {testingConn ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Activity className="w-3.5 h-3.5 text-[#5938F5]" />
+                        )}
+                        {testingConn ? "Testing..." : "Test Connection"}
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSaveCustomProvider(false)}
+                          disabled={savingCustom || testingConn}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold cursor-pointer"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          Save Configuration
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveCustomProvider(true)}
+                          disabled={savingCustom || testingConn}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          {savingCustom ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          )}
+                          Verify, Save & Activate
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Global Monthly Spend Limit (USD)
+                      Monthly Spend Limit (USD)
                     </label>
                     <input
                       type="number"
@@ -480,7 +752,20 @@ export default function SuperAdminAIControlPage() {
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Global Rate Limit (Req / Min)
+                      Monthly Request Limit
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="100"
+                      value={globalRequestLimit}
+                      onChange={(e) => setGlobalRequestLimit(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Global Rate Limit (/Min)
                     </label>
                     <input
                       type="number"
@@ -495,7 +780,7 @@ export default function SuperAdminAIControlPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={handleTestConnection}
+                    onClick={() => handleTestConnection("active")}
                     disabled={testingConn}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold cursor-pointer"
                   >
@@ -514,7 +799,7 @@ export default function SuperAdminAIControlPage() {
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5938F5] hover:bg-[#4d2ee0] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                   >
                     {savingCentral ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                    Save Central Config
+                    {centralProvider === "custom" ? "Save Global Limits & Activate" : "Save Central Config"}
                   </button>
                 </div>
 
@@ -551,8 +836,12 @@ export default function SuperAdminAIControlPage() {
                 </div>
 
                 <div className="space-y-2">
-                  {(["gemini", "openai"] as const).map((prov) => {
+                  {(["gemini", "openai", "custom"] as const).map((prov) => {
                     const st = data.centralConfig.credentials[prov];
+                    const label =
+                      prov === "custom"
+                        ? `${data.centralConfig.customProvider.displayName || "FreeAPI LM"} (Custom)`
+                        : prov.toUpperCase();
                     return (
                       <div
                         key={prov}
@@ -565,7 +854,7 @@ export default function SuperAdminAIControlPage() {
                             }`}
                           />
                           <div>
-                            <p className="font-semibold text-slate-900 uppercase">{prov}</p>
+                            <p className="font-semibold text-slate-900">{label}</p>
                             <p className="text-[11px] text-slate-500">
                               {st.configured
                                 ? `${st.source === "encrypted_db" ? "Encrypted DB" : "Server Env"} · ${st.maskedIndicator || "••••••••"}`
@@ -591,7 +880,7 @@ export default function SuperAdminAIControlPage() {
 
                 {!data.centralConfig.encryptionKeyConfigured && (
                   <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">
-                    Set <code className="font-mono">AI_CREDENTIALS_ENCRYPTION_KEY</code> (or <code className="font-mono">ENCRYPTION_KEY</code>) in server environment variables to enable encrypted DB credential overrides, or configure <code className="font-mono">GEMINI_API_KEY</code> / <code className="font-mono">OPENAI_API_KEY</code> directly in Vercel environment variables.
+                    Set <code className="font-mono">AI_CREDENTIALS_ENCRYPTION_KEY</code> (or <code className="font-mono">ENCRYPTION_KEY</code>) in server environment variables to enable encrypted DB credential overrides, or configure server API keys directly in deployment environment variables.
                   </div>
                 )}
 
@@ -599,11 +888,12 @@ export default function SuperAdminAIControlPage() {
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <select
                       value={credProvider}
-                      onChange={(e) => setCredProvider(e.target.value as "gemini" | "openai")}
+                      onChange={(e) => setCredProvider(e.target.value as ProviderId)}
                       className="px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white font-semibold"
                     >
                       <option value="gemini">Google Gemini</option>
                       <option value="openai">OpenAI</option>
+                      <option value="custom">FreeAPI LM (Custom)</option>
                     </select>
                     <input
                       type="password"
@@ -640,8 +930,9 @@ export default function SuperAdminAIControlPage() {
                 <p className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">
                   {data.aggregate.totalRequests.toLocaleString()}
                 </p>
-                <p className="text-[11px] text-rose-600 mt-1">
-                  {data.aggregate.totalFailedRequests} failed/timeout
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Cap: {data.centralConfig.globalMonthlyRequestLimit.toLocaleString()} req ·{" "}
+                  <span className="text-rose-600">{data.aggregate.totalFailedRequests} failed</span>
                 </p>
               </div>
               <div className="bg-white rounded-2xl border border-slate-200 p-4">
@@ -657,6 +948,7 @@ export default function SuperAdminAIControlPage() {
                 </p>
                 <p className="text-[11px] text-slate-400 mt-1">
                   Global cap: ${data.centralConfig.globalMonthlySpendLimitUsd.toFixed(2)}
+                  {data.aggregate.hasUnpricedUsage ? " (excludes custom provider)" : ""}
                 </p>
               </div>
               <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
@@ -668,6 +960,11 @@ export default function SuperAdminAIControlPage() {
                 <p className="text-xs text-slate-700 tabular-nums">
                   OpenAI: <strong>${(data.aggregate.providerTotals.openai?.costUsd ?? 0).toFixed(4)}</strong> (
                   {data.aggregate.providerTotals.openai?.requests ?? 0} req)
+                </p>
+                <p className="text-xs text-slate-700 tabular-nums">
+                  {data.centralConfig.customProvider.displayName || "Custom"}:{" "}
+                  <strong className="text-slate-500">Pricing unavailable</strong> (
+                  {data.aggregate.providerTotals.custom?.requests ?? 0} req)
                 </p>
               </div>
             </div>

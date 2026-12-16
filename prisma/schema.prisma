@@ -44,12 +44,21 @@ model User {
   role                  String               @default("user")
   status                String               @default("active")
   sessionVersion        Int                  @default(1)
+  phoneCountryCode      String?
+  phoneNumber           String?
   organizationId        String?
   organization          Organization?        @relation(fields: [organizationId], references: [id], onDelete: SetNull)
   accounts              Account[]
   sessions              Session[]
   passwordResetTokens   PasswordResetToken[]
   assignedConversations Conversation[]       @relation("AssignedConversations")
+  assignedContacts      Contact[]            @relation("AssignedContacts")
+  contactNotes          ContactNote[]        @relation("ContactNoteAuthor")
+  assignedReminders     Reminder[]           @relation("AssignedReminders")
+  createdReminders      Reminder[]           @relation("CreatedReminders")
+  createdScheduledMsgs  ScheduledMessage[]   @relation("CreatedScheduledMessages")
+  assignedScheduledMsgs ScheduledMessage[]   @relation("AssignedScheduledMessages")
+  notifications         Notification[]
   mediaAssets           MediaAsset[]
   sentTeamInvites       TeamInvite[]         @relation("InvitedTeamMembers")
   createdAt             DateTime             @default(now())
@@ -58,6 +67,7 @@ model User {
   @@index([status])
   @@index([role, status])
   @@index([organizationId])
+  @@index([phoneNumber])
 }
 
 model VerificationToken {
@@ -98,6 +108,14 @@ model Organization {
   aiKnowledgeDocuments AIKnowledgeDocument[]
   aiKnowledgeEntries   AIKnowledgeEntry[]
   aiConversationStates AIConversationState[]
+  templates            Template[]
+  contactNotes         ContactNote[]
+  crmCustomFields      CrmCustomFieldDefinition[]
+  reminders            Reminder[]
+  reminderAttempts     ReminderDeliveryAttempt[]
+  scheduledMessages    ScheduledMessage[]
+  automationEnrollments AutomationEnrollment[]
+  notifications        Notification[]
 
   @@index([status])
   @@index([planTier])
@@ -148,53 +166,80 @@ model WhatsAppPhoneNumber {
 }
 
 model Contact {
-  id             String         @id @default(cuid())
-  organizationId String?
-  environment    String         @default("production") // "production" | "sandbox"
-  name           String
-  phoneNumber    String         @unique
-  waId           String?
-  tags           String?
-  status         String         @default("active")
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @default(now()) @updatedAt
-  messages             Message[]
-  conversations        Conversation[]
-  aiConversationStates AIConversationState[]
+  id                String    @id @default(cuid())
+  organizationId    String?
+  environment       String    @default("production") // "production" | "sandbox"
+  name              String
+  phoneNumber       String    @unique
+  waId              String?
+  email             String?
+  company           String?
+  photoUrl          String?
+  source            String?   @default("manual")
+  assignedUserId    String?
+  tags              String?
+  status            String    @default("active") // "active" | "opted_out" | "blocked" | "archived"
+  leadStatus        String    @default("new") // "new" | "contacted" | "interested" | "follow_up" | "converted" | "lost"
+  nextFollowUpAt    DateTime?
+  lastInteractionAt DateTime?
+  customFields      String    @default("{}")
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @default(now()) @updatedAt
+
+  messages              Message[]
+  conversations         Conversation[]
+  aiConversationStates  AIConversationState[]
+  notes                 ContactNote[]
+  reminders             Reminder[]
+  scheduledMessages     ScheduledMessage[]
+  automationEnrollments AutomationEnrollment[]
+  notifications         Notification[]
 
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  assignedUser User?         @relation("AssignedContacts", fields: [assignedUserId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, environment, updatedAt(sort: Desc)])
   @@index([organizationId, environment, status])
+  @@index([organizationId, environment, leadStatus])
+  @@index([organizationId, assignedUserId])
+  @@index([organizationId, nextFollowUpAt])
 }
 
 model Conversation {
-  id             String   @id @default(cuid())
+  id             String     @id @default(cuid())
   contactId      String
   organizationId String?
   assignedUserId String?
-  environment    String   @default("production") // "production" | "sandbox"
-  status         String   @default("open") // "open" | "closed"
-  lastMessageAt  DateTime @default(now())
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  environment    String     @default("production") // "production" | "sandbox"
+  status         String     @default("open") // "open" | "closed"
+  lastMessageAt  DateTime   @default(now())
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
 
-  contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
-  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
-  assignedUser User?         @relation("AssignedConversations", fields: [assignedUserId], references: [id], onDelete: SetNull)
+  contact           Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  organization      Organization?      @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  assignedUser      User?              @relation("AssignedConversations", fields: [assignedUserId], references: [id], onDelete: SetNull)
+  reminders         Reminder[]
+  scheduledMessages ScheduledMessage[]
 
   @@index([organizationId, environment, lastMessageAt(sort: Desc)])
   @@index([organizationId, assignedUserId])
 }
 
 model Template {
-  id        String   @id @default(cuid())
-  name      String
-  category  String
-  language  String   @default("en_US")
-  status    String   @default("APPROVED")
-  body      String
-  createdAt DateTime @default(now())
+  id             String        @id @default(cuid())
+  organizationId String?
+  environment    String        @default("production")
+  name           String
+  category       String
+  language       String        @default("en_US")
+  status         String        @default("APPROVED")
+  body           String
+  createdAt      DateTime      @default(now())
+
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, status])
 }
 
 model Campaign {
@@ -445,8 +490,9 @@ model Automation {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  organization Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   executions   AutomationExecution[]
+  enrollments  AutomationEnrollment[]
 
   @@index([organizationId, status, triggerType])
   @@index([organizationId, updatedAt(sort: Desc)])
@@ -601,6 +647,188 @@ model AIConversationState {
   @@index([contactId])
 }
 
+model ContactNote {
+  id             String   @id @default(cuid())
+  organizationId String
+  contactId      String
+  authorUserId   String?
+  authorName     String?
+  content        String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact      Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  author       User?        @relation("ContactNoteAuthor", fields: [authorUserId], references: [id], onDelete: SetNull)
 
+  @@index([organizationId, contactId, createdAt(sort: Desc)])
+}
 
+model CrmCustomFieldDefinition {
+  id             String   @id @default(cuid())
+  organizationId String
+  key            String
+  label          String
+  fieldType      String   @default("text") // "text" | "number" | "date" | "select" | "tag"
+  optionsJson    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, key])
+  @@index([organizationId, fieldType])
+}
+
+model Reminder {
+  id              String    @id @default(cuid())
+  organizationId  String
+  environment     String    @default("production")
+  contactId       String?
+  conversationId  String?
+  assignedUserId  String?
+  createdByUserId String?
+  title           String
+  phoneNumber     String?
+  description     String?
+  scheduledDate   String    // YYYY-MM-DD in explicit timezone
+  scheduledTime   String    // HH:mm in explicit timezone
+  timezone        String    @default("UTC")
+  dueAt           DateTime  // Persisted UTC timestamp used for server-side execution
+  snoozedUntil    DateTime?
+  reminderType    String    @default("follow_up_lead") // "follow_up_lead" | "call_customer" | "send_whatsapp_message" | "payment_followup" | "appointment_reminder" | "custom"
+  deliveryMethod  String    @default("in_app") // Comma-separated: "in_app", "email", "whatsapp"
+  payloadJson     String    @default("{}")
+  status          String    @default("pending") // "pending" | "due" | "completed" | "snoozed" | "cancelled"
+  processingLockAt DateTime?
+  attemptCount    Int       @default(0)
+  maxAttempts     Int       @default(3)
+  nextRetryAt     DateTime?
+  lastAttemptAt   DateTime?
+  deliveredAt     DateTime?
+  completedAt     DateTime?
+  cancelledAt     DateTime?
+  lastError       String?
+  idempotencyKey  String?   @unique
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  organization Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact      Contact?                  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  conversation Conversation?             @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  assignedUser User?                     @relation("AssignedReminders", fields: [assignedUserId], references: [id], onDelete: SetNull)
+  createdBy    User?                     @relation("CreatedReminders", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  attempts     ReminderDeliveryAttempt[]
+  notifications Notification[]
+
+  @@index([organizationId, status, dueAt])
+  @@index([status, dueAt])
+  @@index([organizationId, contactId])
+  @@index([organizationId, assignedUserId])
+}
+
+model ReminderDeliveryAttempt {
+  id                String   @id @default(cuid())
+  reminderId        String
+  organizationId    String
+  channel           String   // "in_app" | "email" | "whatsapp"
+  attemptNumber     Int      @default(1)
+  status            String   // "succeeded" | "failed" | "skipped"
+  errorMessage      String?
+  externalMessageId String?
+  createdAt         DateTime @default(now())
+
+  reminder     Reminder     @relation(fields: [reminderId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([reminderId, createdAt(sort: Desc)])
+  @@index([organizationId, createdAt(sort: Desc)])
+}
+
+model ScheduledMessage {
+  id                 String    @id @default(cuid())
+  organizationId     String
+  environment        String    @default("production")
+  contactId          String
+  conversationId     String?
+  createdByUserId    String?
+  assignedUserId     String?
+  messageType        String    @default("text") // "text" | "template"
+  content            String
+  templateName       String?
+  templateLanguage   String?   @default("en_US")
+  templateComponents String?
+  timezone           String    @default("UTC")
+  scheduledAt        DateTime  // Persisted UTC timestamp
+  status             String    @default("scheduled") // "scheduled" | "queued" | "sent" | "delivered" | "read" | "failed" | "cancelled"
+  processingLockAt   DateTime?
+  messageId          String?
+  wamId              String?
+  attemptCount       Int       @default(0)
+  maxAttempts        Int       @default(3)
+  lastAttemptAt      DateTime?
+  sentAt             DateTime?
+  cancelledAt        DateTime?
+  errorMessage       String?
+  idempotencyKey     String?   @unique
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  createdBy    User?         @relation("CreatedScheduledMessages", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  assignedUser User?         @relation("AssignedScheduledMessages", fields: [assignedUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, status, scheduledAt])
+  @@index([status, scheduledAt])
+  @@index([organizationId, contactId])
+  @@index([wamId])
+}
+
+model AutomationEnrollment {
+  id               String    @id @default(cuid())
+  organizationId   String
+  automationId     String
+  contactId        String
+  environment      String    @default("production")
+  status           String    @default("active") // "active" | "paused" | "completed" | "cancelled" | "failed"
+  enrolledByUserId String?
+  currentStep      Int       @default(0)
+  lastTriggeredAt  DateTime?
+  nextRunAt        DateTime?
+  lastError        String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  automation   Automation   @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  contact      Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, automationId, contactId])
+  @@index([organizationId, status, nextRunAt])
+  @@index([organizationId, contactId])
+}
+
+model Notification {
+  id             String    @id @default(cuid())
+  organizationId String
+  userId         String?
+  contactId      String?
+  reminderId     String?
+  type           String    @default("reminder_due")
+  title          String
+  message        String
+  linkUrl        String?
+  isRead         Boolean   @default(false)
+  readAt         DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  contact      Contact?     @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  reminder     Reminder?    @relation(fields: [reminderId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, userId, isRead, createdAt(sort: Desc)])
+  @@index([organizationId, createdAt(sort: Desc)])
+}

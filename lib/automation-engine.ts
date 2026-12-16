@@ -87,6 +87,10 @@ export interface AutomationTriggerEvent {
   messageContent?: string;
   messageType?: string;
   assignedUserId?: string | null;
+  addedTag?: string | null;
+  leadStatus?: string | null;
+  reminderType?: string | null;
+  loopDepth?: number;
   isTest?: boolean;
   dryRun?: boolean;
 }
@@ -133,7 +137,13 @@ const VALID_TRIGGER_TYPES = new Set<AutomationTriggerType>([
   "incoming_message",
   "keyword",
   "new_contact",
+  "contact_created",
   "conversation_assigned",
+  "tag_added",
+  "lead_status_changed",
+  "reminder_due",
+  "follow_up_overdue",
+  "contact_inactive",
 ]);
 
 const VALID_STATUSES = new Set<AutomationStatus>(["active", "paused", "draft"]);
@@ -144,6 +154,9 @@ const VALID_CONDITION_FIELDS = new Set<AutomationConditionRule["field"]>([
   "contact.name",
   "contact.phoneNumber",
   "contact.status",
+  "contact.leadStatus",
+  "contact.company",
+  "contact.source",
   "contact.tags",
   "conversation.status",
   "conversation.assignedUserId",
@@ -162,8 +175,17 @@ const VALID_OPERATORS = new Set<ConditionOperator>([
   "outside_business_hours",
 ]);
 
-const PERMITTED_CONTACT_UPDATE_FIELDS = new Set(["name", "status"]);
+const PERMITTED_CONTACT_UPDATE_FIELDS = new Set(["name", "status", "leadStatus", "company"]);
 const PERMITTED_CONTACT_STATUSES = new Set(["active", "archived", "blocked", "opted_out"]);
+const PERMITTED_LEAD_STATUSES = new Set(["new", "contacted", "interested", "follow_up", "converted", "lost"]);
+const PERMITTED_REMINDER_TYPES = new Set([
+  "follow_up_lead",
+  "call_customer",
+  "send_whatsapp_message",
+  "payment_followup",
+  "appointment_reminder",
+  "custom",
+]);
 
 // Per-process rate limiter for outbound automation replies (prevents spam/loops & protects Meta rate limits)
 const automationSendTimestamps = new Map<string, number[]>();
@@ -257,6 +279,15 @@ export function validateAutomationAction(action: unknown): AutomationAction {
           : null;
       return { type: "assign_conversation", assignedUserId };
     }
+    case "assign_team_member": {
+      const assignedUserId =
+        a.assignedUserId === null || a.assignedUserId === ""
+          ? null
+          : typeof a.assignedUserId === "string"
+          ? a.assignedUserId.trim()
+          : null;
+      return { type: "assign_team_member", assignedUserId };
+    }
     case "add_contact_tag": {
       const tag = typeof a.tag === "string" ? a.tag.trim().slice(0, 64) : "";
       if (!tag) throw new Error("Contact tag cannot be empty.");
@@ -270,18 +301,89 @@ export function validateAutomationAction(action: unknown): AutomationAction {
     case "update_contact_field": {
       const field = typeof a.field === "string" ? a.field.trim() : "";
       if (!PERMITTED_CONTACT_UPDATE_FIELDS.has(field)) {
-        throw new Error(`Updating contact field "${field}" is not permitted. Allowed fields: name, status.`);
+        throw new Error(
+          `Updating contact field "${field}" is not permitted. Allowed fields: name, status, leadStatus, company.`
+        );
       }
       const value = typeof a.value === "string" ? a.value.trim().slice(0, 120) : "";
       if (!value) throw new Error("Contact field update value cannot be empty.");
       if (field === "status" && !PERMITTED_CONTACT_STATUSES.has(value.toLowerCase())) {
         throw new Error("Contact status must be one of: active, archived, blocked, opted_out.");
       }
+      if (field === "leadStatus" && !PERMITTED_LEAD_STATUSES.has(value.toLowerCase())) {
+        throw new Error("Lead status must be one of: new, contacted, interested, follow_up, converted, lost.");
+      }
       return {
         type: "update_contact_field",
-        field: field as "name" | "status",
-        value: field === "status" ? value.toLowerCase() : value,
+        field: field as "name" | "status" | "leadStatus" | "company",
+        value: field === "status" || field === "leadStatus" ? value.toLowerCase() : value,
       };
+    }
+    case "update_lead_status": {
+      const leadStatus = typeof a.leadStatus === "string" ? a.leadStatus.trim().toLowerCase() : "";
+      if (!PERMITTED_LEAD_STATUSES.has(leadStatus)) {
+        throw new Error("Lead status must be one of: new, contacted, interested, follow_up, converted, lost.");
+      }
+      return {
+        type: "update_lead_status",
+        leadStatus: leadStatus as "new" | "contacted" | "interested" | "follow_up" | "converted" | "lost",
+      };
+    }
+    case "create_reminder": {
+      const title = typeof a.title === "string" ? a.title.trim().slice(0, 160) : "";
+      if (!title) throw new Error("Reminder title is required.");
+      const rawType = typeof a.reminderType === "string" ? a.reminderType.trim() : "follow_up_lead";
+      const reminderType = PERMITTED_REMINDER_TYPES.has(rawType) ? rawType : "follow_up_lead";
+      const delayMinutes = Number.isFinite(Number(a.delayMinutes))
+        ? Math.max(0, Math.min(60 * 24 * 30, Math.round(Number(a.delayMinutes))))
+        : undefined;
+      const delayHours = Number.isFinite(Number(a.delayHours))
+        ? Math.max(0, Math.min(24 * 90, Math.round(Number(a.delayHours))))
+        : undefined;
+      const delayDays = Number.isFinite(Number(a.delayDays))
+        ? Math.max(0, Math.min(365, Math.round(Number(a.delayDays))))
+        : undefined;
+      const deliveryMethod =
+        typeof a.deliveryMethod === "string" && a.deliveryMethod.trim()
+          ? a.deliveryMethod.trim().slice(0, 64)
+          : "in_app";
+      const timezone =
+        typeof a.timezone === "string" && a.timezone.trim() ? a.timezone.trim().slice(0, 64) : "UTC";
+      const description =
+        typeof a.description === "string" && a.description.trim()
+          ? a.description.trim().slice(0, 500)
+          : undefined;
+      return {
+        type: "create_reminder",
+        title,
+        reminderType: reminderType as
+          | "follow_up_lead"
+          | "call_customer"
+          | "send_whatsapp_message"
+          | "payment_followup"
+          | "appointment_reminder"
+          | "custom",
+        ...(delayMinutes !== undefined ? { delayMinutes } : {}),
+        ...(delayHours !== undefined ? { delayHours } : {}),
+        ...(delayDays !== undefined ? { delayDays } : {}),
+        deliveryMethod,
+        timezone,
+        ...(description ? { description } : {}),
+      };
+    }
+    case "add_internal_note": {
+      const content = typeof a.content === "string" ? a.content.trim().slice(0, 2000) : "";
+      if (!content) throw new Error("Internal note content cannot be empty.");
+      return { type: "add_internal_note", content };
+    }
+    case "notify_assigned_agent": {
+      const title =
+        typeof a.title === "string" && a.title.trim()
+          ? a.title.trim().slice(0, 140)
+          : "CRM Workflow Notification";
+      const message = typeof a.message === "string" ? a.message.trim().slice(0, 500) : "";
+      if (!message) throw new Error("Notification message cannot be empty.");
+      return { type: "notify_assigned_agent", title, message };
     }
     case "delay": {
       const seconds = Math.round(Number(a.seconds));
@@ -453,7 +555,7 @@ export function validateAutomationInput(input: {
     !VALID_TRIGGER_TYPES.has(effectiveTriggerType as AutomationTriggerType)
   ) {
     throw new Error(
-      "Invalid triggerType. Supported triggers: incoming_message, keyword, new_contact, conversation_assigned."
+      "Invalid triggerType. Supported triggers: incoming_message, keyword, new_contact, contact_created, conversation_assigned, tag_added, lead_status_changed, reminder_due, follow_up_overdue, contact_inactive."
     );
   }
   const triggerType = effectiveTriggerType as AutomationTriggerType;
@@ -488,6 +590,27 @@ export function validateAutomationInput(input: {
       typeof rawTriggerConfig.assignedUserId === "string" && rawTriggerConfig.assignedUserId.trim()
         ? rawTriggerConfig.assignedUserId.trim()
         : null;
+  } else if (triggerType === "tag_added") {
+    if (typeof rawTriggerConfig.tag === "string" && rawTriggerConfig.tag.trim()) {
+      triggerConfig.tag = rawTriggerConfig.tag.trim().slice(0, 64);
+    }
+  } else if (triggerType === "lead_status_changed") {
+    if (
+      typeof rawTriggerConfig.targetLeadStatus === "string" &&
+      PERMITTED_LEAD_STATUSES.has(rawTriggerConfig.targetLeadStatus.trim().toLowerCase())
+    ) {
+      triggerConfig.targetLeadStatus = rawTriggerConfig.targetLeadStatus.trim().toLowerCase();
+    }
+  } else if (triggerType === "reminder_due" || triggerType === "follow_up_overdue") {
+    if (
+      typeof rawTriggerConfig.reminderType === "string" &&
+      PERMITTED_REMINDER_TYPES.has(rawTriggerConfig.reminderType.trim())
+    ) {
+      triggerConfig.reminderType = rawTriggerConfig.reminderType.trim();
+    }
+  } else if (triggerType === "contact_inactive") {
+    const days = Number(rawTriggerConfig.inactivityDays ?? 7);
+    triggerConfig.inactivityDays = Number.isFinite(days) ? Math.max(1, Math.min(365, Math.round(days))) : 7;
   }
 
   // Validate condition rules
@@ -617,8 +740,8 @@ export function matchesTrigger(
     return event.triggerType === "incoming_message";
   }
 
-  if (automation.triggerType === "new_contact") {
-    return event.triggerType === "new_contact";
+  if (automation.triggerType === "new_contact" || automation.triggerType === "contact_created") {
+    return event.triggerType === "new_contact" || event.triggerType === "contact_created";
   }
 
   if (automation.triggerType === "conversation_assigned") {
@@ -627,6 +750,48 @@ export function matchesTrigger(
       return event.assignedUserId === automation.triggerConfig.assignedUserId;
     }
     return true;
+  }
+
+  if (automation.triggerType === "tag_added") {
+    if (event.triggerType !== "tag_added") return false;
+    if (automation.triggerConfig.tag?.trim()) {
+      return (
+        (event.addedTag || "").trim().toLowerCase() ===
+        automation.triggerConfig.tag.trim().toLowerCase()
+      );
+    }
+    return true;
+  }
+
+  if (automation.triggerType === "lead_status_changed") {
+    if (event.triggerType !== "lead_status_changed") return false;
+    if (automation.triggerConfig.targetLeadStatus?.trim()) {
+      return (
+        (event.leadStatus || "").trim().toLowerCase() ===
+        automation.triggerConfig.targetLeadStatus.trim().toLowerCase()
+      );
+    }
+    return true;
+  }
+
+  if (automation.triggerType === "reminder_due") {
+    if (event.triggerType !== "reminder_due") return false;
+    if (automation.triggerConfig.reminderType?.trim()) {
+      return (event.reminderType || "").trim() === automation.triggerConfig.reminderType.trim();
+    }
+    return true;
+  }
+
+  if (automation.triggerType === "follow_up_overdue") {
+    if (event.triggerType !== "follow_up_overdue") return false;
+    if (automation.triggerConfig.reminderType?.trim()) {
+      return (event.reminderType || "").trim() === automation.triggerConfig.reminderType.trim();
+    }
+    return true;
+  }
+
+  if (automation.triggerType === "contact_inactive") {
+    return event.triggerType === "contact_inactive";
   }
 
   if (automation.triggerType === "keyword") {
@@ -671,6 +836,9 @@ export function evaluateConditions(
       name?: string | null;
       phoneNumber?: string | null;
       status?: string | null;
+      leadStatus?: string | null;
+      company?: string | null;
+      source?: string | null;
       tags?: string | null;
     };
     conversation?: {
@@ -712,6 +880,15 @@ export function evaluateConditions(
         break;
       case "contact.status":
         actual = (context.contact.status || "active").trim().toLowerCase();
+        break;
+      case "contact.leadStatus":
+        actual = (context.contact.leadStatus || "new").trim().toLowerCase();
+        break;
+      case "contact.company":
+        actual = (context.contact.company || "").trim().toLowerCase();
+        break;
+      case "contact.source":
+        actual = (context.contact.source || "").trim().toLowerCase();
         break;
       case "contact.tags":
         actual = tags.join(",");
@@ -816,6 +993,10 @@ async function executeSingleActionWithRetry(
       name: string;
       phoneNumber: string;
       status: string;
+      leadStatus?: string | null;
+      company?: string | null;
+      source?: string | null;
+      assignedUserId?: string | null;
       tags: string | null;
     };
     conversationId: string | null;
@@ -844,6 +1025,27 @@ async function executeSingleActionWithRetry(
   while (attempts < ctx.maxRetries) {
     attempts += 1;
     try {
+      if (
+        action.type === "send_whatsapp_text" ||
+        action.type === "send_whatsapp_template" ||
+        action.type === "send_image" ||
+        action.type === "send_audio" ||
+        action.type === "send_document"
+      ) {
+        const contactStatus = (ctx.contact.status || "active").toLowerCase();
+        if (contactStatus === "opted_out" || contactStatus === "blocked") {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: `Contact is marked as ${contactStatus}. Outbound WhatsApp messaging is blocked.`,
+            errorType: "opted_out",
+            retryable: false,
+          };
+        }
+      }
+
       if (action.type === "send_whatsapp_text") {
         // 1. Check 24-hour WhatsApp customer service window strictly from latest inbound message
         const lastInbound = await db.message.findFirst({
@@ -1282,10 +1484,149 @@ async function executeSingleActionWithRetry(
         });
         if (action.field === "name") ctx.contact.name = action.value;
         if (action.field === "status") ctx.contact.status = action.value;
+        if (action.field === "leadStatus") ctx.contact.leadStatus = action.value;
+        if (action.field === "company") ctx.contact.company = action.value;
         return { actionType: action.type, branch, success: true, attempts };
       }
 
-      if (action.type === "assign_conversation") {
+      if (action.type === "update_lead_status") {
+        await db.contact.update({
+          where: { id: ctx.contact.id },
+          data: { leadStatus: action.leadStatus, updatedAt: now() },
+        });
+        ctx.contact.leadStatus = action.leadStatus;
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "add_internal_note") {
+        if (!db?.contactNote?.create) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: "CRM notes table is not available until database migration completes.",
+            retryable: false,
+          };
+        }
+        const rendered = interpolateTemplate(action.content, {
+          contactName: ctx.contact.name || `+${ctx.contact.phoneNumber}`,
+          contactPhone: ctx.contact.phoneNumber,
+          messageContent: ctx.messageContent,
+        });
+        await db.contactNote.create({
+          data: {
+            organizationId: ctx.organizationId,
+            contactId: ctx.contact.id,
+            authorName: "Automation Workflow",
+            content: rendered,
+          },
+          select: { id: true },
+        });
+        await db.contact
+          .update({
+            where: { id: ctx.contact.id },
+            data: { lastInteractionAt: now(), updatedAt: now() },
+            select: { id: true },
+          })
+          .catch(() => {});
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "create_reminder") {
+        if (!db?.reminder?.create) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: "Reminders table is not available until database migration completes.",
+            retryable: false,
+          };
+        }
+        const baseNow = now();
+        const offsetMs =
+          (Number(action.delayDays || 0) * 24 * 60 +
+            Number(action.delayHours || 0) * 60 +
+            Number(action.delayMinutes || 0)) *
+          60 *
+          1000;
+        const dueAt = new Date(baseNow.getTime() + (offsetMs > 0 ? offsetMs : 60 * 60 * 1000));
+        const tz = action.timezone?.trim() || "UTC";
+        const isoDate = dueAt.toISOString().slice(0, 10);
+        const isoTime = dueAt.toISOString().slice(11, 16);
+        const renderedTitle = interpolateTemplate(action.title, {
+          contactName: ctx.contact.name || `+${ctx.contact.phoneNumber}`,
+          contactPhone: ctx.contact.phoneNumber,
+          messageContent: ctx.messageContent,
+        });
+        await db.reminder.create({
+          data: {
+            organizationId: ctx.organizationId,
+            environment: ctx.environment,
+            contactId: ctx.contact.id,
+            conversationId: ctx.conversationId,
+            assignedUserId: ctx.contact.assignedUserId ?? null,
+            title: renderedTitle,
+            phoneNumber: ctx.contact.phoneNumber,
+            description: action.description || null,
+            scheduledDate: isoDate,
+            scheduledTime: isoTime,
+            timezone: tz,
+            dueAt,
+            reminderType: action.reminderType || "follow_up_lead",
+            deliveryMethod: action.deliveryMethod || "in_app",
+            status: "pending",
+          },
+          select: { id: true },
+        });
+        await db.contact
+          .update({
+            where: { id: ctx.contact.id },
+            data: { nextFollowUpAt: dueAt, updatedAt: now() },
+            select: { id: true },
+          })
+          .catch(() => {});
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "notify_assigned_agent") {
+        if (!db?.notification?.create) {
+          return {
+            actionType: action.type,
+            branch,
+            success: false,
+            attempts,
+            error: "Notifications table is not available until database migration completes.",
+            retryable: false,
+          };
+        }
+        const renderedTitle = interpolateTemplate(action.title || "CRM Workflow Alert", {
+          contactName: ctx.contact.name || `+${ctx.contact.phoneNumber}`,
+          contactPhone: ctx.contact.phoneNumber,
+          messageContent: ctx.messageContent,
+        });
+        const renderedMessage = interpolateTemplate(action.message, {
+          contactName: ctx.contact.name || `+${ctx.contact.phoneNumber}`,
+          contactPhone: ctx.contact.phoneNumber,
+          messageContent: ctx.messageContent,
+        });
+        await db.notification.create({
+          data: {
+            organizationId: ctx.organizationId,
+            userId: ctx.contact.assignedUserId ?? null,
+            contactId: ctx.contact.id,
+            type: "automation_alert",
+            title: renderedTitle,
+            message: renderedMessage,
+            linkUrl: `/inbox?contactId=${encodeURIComponent(ctx.contact.id)}`,
+          },
+          select: { id: true },
+        });
+        return { actionType: action.type, branch, success: true, attempts };
+      }
+
+      if (action.type === "assign_conversation" || action.type === "assign_team_member") {
         // Verify target assignee belongs to the SAME organization (strict tenant isolation)
         if (action.assignedUserId) {
           let assignee: { id: string } | null = null;
@@ -1318,6 +1659,17 @@ async function executeSingleActionWithRetry(
               retryable: false,
             };
           }
+        }
+
+        if (action.type === "assign_team_member") {
+          await db.contact
+            .update({
+              where: { id: ctx.contact.id },
+              data: { assignedUserId: action.assignedUserId, updatedAt: now() },
+              select: { id: true },
+            })
+            .catch(() => {});
+          ctx.contact.assignedUserId = action.assignedUserId;
         }
 
         let targetConversationId = ctx.conversationId;
@@ -1944,18 +2296,69 @@ export async function executeAutomationWorkflow(
     }
   }
 
-  // Load contact strictly scoped to this organization
-  const contact = await db.contact.findFirst({
-    where: { id: event.contactId, organizationId: event.organizationId },
-    select: {
-      id: true,
-      name: true,
-      phoneNumber: true,
-      status: true,
-      tags: true,
-      organizationId: true,
-    },
-  });
+  // Prevent cascading automation loops
+  if ((event.loopDepth ?? 0) >= 2 && !event.isTest) {
+    return {
+      automationId: automation.id,
+      automationName: automation.name,
+      executionId: null,
+      idempotencyKey,
+      status: "skipped",
+      matchedTrigger: false,
+      matchedConditions: false,
+      branchExecuted: "none",
+      actionsExecuted: 0,
+      actionsSucceeded: 0,
+      attempts: 0,
+      actionResults: [],
+      errorMessage: "Loop guard: nested CRM automation depth limit reached.",
+    };
+  }
+
+  // Load contact strictly scoped to this organization (graceful fallback if CRM columns not yet migrated)
+  let contact: {
+    id: string;
+    name: string;
+    phoneNumber: string;
+    status: string;
+    tags: string | null;
+    organizationId: string | null;
+    leadStatus?: string | null;
+    company?: string | null;
+    source?: string | null;
+    assignedUserId?: string | null;
+  } | null = null;
+
+  try {
+    contact = await db.contact.findFirst({
+      where: { id: event.contactId, organizationId: event.organizationId },
+      select: {
+        id: true,
+        name: true,
+        phoneNumber: true,
+        status: true,
+        tags: true,
+        organizationId: true,
+        leadStatus: true,
+        company: true,
+        source: true,
+        assignedUserId: true,
+      },
+    });
+  } catch (colErr) {
+    if (!isMissingTableOrColumnError(colErr)) throw colErr;
+    contact = await db.contact.findFirst({
+      where: { id: event.contactId, organizationId: event.organizationId },
+      select: {
+        id: true,
+        name: true,
+        phoneNumber: true,
+        status: true,
+        tags: true,
+        organizationId: true,
+      },
+    });
+  }
 
   if (!contact) {
     return {
@@ -2250,12 +2653,18 @@ export async function dispatchAutomationEvent(
   event: AutomationTriggerEvent,
   customDeps: AutomationEngineDeps = {}
 ): Promise<AutomationRunSummary[]> {
+  if ((event.loopDepth ?? 0) >= 2 && !event.isTest) {
+    return [];
+  }
+
   const db = customDeps.db || prisma;
   if (!db?.automation?.findMany) return [];
 
   const candidateTriggerTypes: AutomationTriggerType[] =
     event.triggerType === "incoming_message"
       ? ["incoming_message", "keyword"]
+      : event.triggerType === "new_contact" || event.triggerType === "contact_created"
+      ? ["new_contact", "contact_created"]
       : [event.triggerType];
 
   let rows: Array<Record<string, unknown>> = [];
@@ -2289,6 +2698,243 @@ export async function dispatchAutomationEvent(
   }
 
   return results;
+}
+
+/**
+ * Enrolls a contact in an organization-owned automation, preventing duplicate active enrollments.
+ */
+export async function enrollContactInAutomation(
+  params: {
+    organizationId: string;
+    automationId: string;
+    contactId: string;
+    environment?: WhatsAppEnvironment;
+    enrolledByUserId?: string;
+    executeImmediately?: boolean;
+  },
+  customDeps: AutomationEngineDeps = {}
+) {
+  const db = customDeps.db || prisma;
+  const nowFn = customDeps.now || (() => new Date());
+  const environment: WhatsAppEnvironment = params.environment || "production";
+
+  const [automationRow, contact] = await Promise.all([
+    db.automation.findFirst({
+      where: { id: params.automationId, organizationId: params.organizationId },
+    }),
+    db.contact.findFirst({
+      where: { id: params.contactId, organizationId: params.organizationId },
+      select: { id: true, status: true },
+    }),
+  ]);
+
+  if (!automationRow) {
+    return { ok: false as const, status: 404, error: "Automation workflow not found in your workspace." };
+  }
+  if (!contact) {
+    return { ok: false as const, status: 404, error: "Contact not found in your workspace." };
+  }
+
+  const existing = await db.automationEnrollment
+    .findUnique({
+      where: {
+        organizationId_automationId_contactId: {
+          organizationId: params.organizationId,
+          automationId: params.automationId,
+          contactId: params.contactId,
+        },
+      },
+    })
+    .catch((err: unknown) => {
+      if (isMissingTableOrColumnError(err)) return null;
+      throw err;
+    });
+
+  if (existing && existing.status === "active") {
+    return {
+      ok: false as const,
+      status: 409,
+      error: "Contact is already actively enrolled in this automation.",
+    };
+  }
+
+  const enrollment = existing
+    ? await db.automationEnrollment.update({
+        where: { id: existing.id },
+        data: {
+          status: "active",
+          environment,
+          enrolledByUserId: params.enrolledByUserId ?? existing.enrolledByUserId,
+          lastError: null,
+          updatedAt: nowFn(),
+        },
+      })
+    : await db.automationEnrollment.create({
+        data: {
+          organizationId: params.organizationId,
+          automationId: params.automationId,
+          contactId: params.contactId,
+          environment,
+          status: "active",
+          enrolledByUserId: params.enrolledByUserId ?? null,
+        },
+      });
+
+  let runSummary: AutomationRunSummary | null = null;
+  if (params.executeImmediately !== false) {
+    const normalized = normalizeAutomationRow(automationRow);
+    runSummary = await executeAutomationWorkflow(
+      normalized,
+      {
+        organizationId: params.organizationId,
+        environment,
+        triggerType: normalized.triggerType,
+        eventId: `enroll:${enrollment.id}:${Date.now()}`,
+        contactId: params.contactId,
+        isTest: true,
+        loopDepth: 1,
+      },
+      customDeps
+    ).catch(() => null);
+
+    await db.automationEnrollment
+      .update({
+        where: { id: enrollment.id },
+        data: {
+          lastTriggeredAt: nowFn(),
+          lastError: runSummary?.errorMessage ?? null,
+        },
+      })
+      .catch(() => {});
+  }
+
+  return { ok: true as const, enrollment, runSummary };
+}
+
+export async function updateAutomationEnrollmentStatus(
+  params: {
+    organizationId: string;
+    enrollmentId: string;
+    status: "active" | "paused" | "cancelled" | "completed";
+  },
+  db: DbClient = prisma
+) {
+  const existing = await db.automationEnrollment.findFirst({
+    where: { id: params.enrollmentId, organizationId: params.organizationId },
+    select: { id: true },
+  });
+  if (!existing) {
+    return { ok: false as const, status: 404, error: "Enrollment not found in your workspace." };
+  }
+  const updated = await db.automationEnrollment.update({
+    where: { id: existing.id },
+    data: { status: params.status },
+  });
+  return { ok: true as const, enrollment: updated };
+}
+
+/**
+ * Evaluates time-based CRM triggers (`follow_up_overdue` and `contact_inactive`)
+ * safely on cron sweeps with per-day idempotency keys.
+ */
+export async function evaluateCrmTimeAutomations(
+  customDeps: AutomationEngineDeps = {}
+): Promise<{ overdueTriggered: number; inactiveTriggered: number }> {
+  const db = customDeps.db || prisma;
+  const nowFn = customDeps.now || (() => new Date());
+  const now = nowFn();
+  const dayKey = now.toISOString().slice(0, 10);
+
+  let overdueTriggered = 0;
+  let inactiveTriggered = 0;
+
+  if (!db?.automation?.findMany) {
+    return { overdueTriggered, inactiveTriggered };
+  }
+
+  let timeAutomations: Array<Record<string, unknown>> = [];
+  try {
+    timeAutomations = await db.automation.findMany({
+      where: {
+        status: "active",
+        triggerType: { in: ["follow_up_overdue", "contact_inactive"] },
+      },
+    });
+  } catch (err) {
+    if (isMissingTableOrColumnError(err)) return { overdueTriggered, inactiveTriggered };
+    throw err;
+  }
+
+  for (const row of timeAutomations) {
+    const auto = normalizeAutomationRow(row);
+    if (auto.triggerType === "follow_up_overdue" && db?.reminder?.findMany) {
+      const overdueReminders = await db.reminder
+        .findMany({
+          where: {
+            organizationId: auto.organizationId,
+            status: { in: ["pending", "due", "snoozed"] },
+            dueAt: { lt: now },
+            contactId: { not: null },
+          },
+          select: { id: true, contactId: true, environment: true, reminderType: true, conversationId: true },
+          take: 50,
+        })
+        .catch(() => []);
+
+      for (const rem of overdueReminders) {
+        if (!rem.contactId) continue;
+        const summary = await executeAutomationWorkflow(
+          auto,
+          {
+            organizationId: auto.organizationId,
+            environment: (rem.environment === "sandbox" ? "sandbox" : "production") as WhatsAppEnvironment,
+            triggerType: "follow_up_overdue",
+            eventId: `overdue:${rem.id}:${dayKey}`,
+            contactId: rem.contactId,
+            conversationId: rem.conversationId ?? null,
+            reminderType: rem.reminderType,
+            loopDepth: 1,
+          },
+          customDeps
+        ).catch(() => null);
+        if (summary?.status === "succeeded") overdueTriggered += 1;
+      }
+    }
+
+    if (auto.triggerType === "contact_inactive" && db?.contact?.findMany) {
+      const days = Math.max(1, auto.triggerConfig.inactivityDays || 7);
+      const cutoff = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+      const inactiveContacts = await db.contact
+        .findMany({
+          where: {
+            organizationId: auto.organizationId,
+            status: "active",
+            OR: [{ lastInteractionAt: { lt: cutoff } }, { lastInteractionAt: null, updatedAt: { lt: cutoff } }],
+          },
+          select: { id: true, environment: true },
+          take: 50,
+        })
+        .catch(() => []);
+
+      for (const c of inactiveContacts) {
+        const summary = await executeAutomationWorkflow(
+          auto,
+          {
+            organizationId: auto.organizationId,
+            environment: (c.environment === "sandbox" ? "sandbox" : "production") as WhatsAppEnvironment,
+            triggerType: "contact_inactive",
+            eventId: `inactive:${c.id}:${dayKey}`,
+            contactId: c.id,
+            loopDepth: 1,
+          },
+          customDeps
+        ).catch(() => null);
+        if (summary?.status === "succeeded") inactiveTriggered += 1;
+      }
+    }
+  }
+
+  return { overdueTriggered, inactiveTriggered };
 }
 
 // ==========================================

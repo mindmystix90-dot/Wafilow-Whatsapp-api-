@@ -461,7 +461,10 @@ export interface CustomerWindowStatus {
  * the customer's latest INBOUND message timestamp.
  * Outbound agent messages NEVER extend or reopen this window.
  */
-export function calculateCustomerWindow(lastInboundTimestamp?: Date | string | null): CustomerWindowStatus {
+export function calculateCustomerWindow(
+  lastInboundTimestamp?: Date | string | null,
+  referenceNow: Date = new Date()
+): CustomerWindowStatus {
   if (!lastInboundTimestamp) {
     return {
       isOpen: false,
@@ -485,7 +488,7 @@ export function calculateCustomerWindow(lastInboundTimestamp?: Date | string | n
 
   const WINDOW_DURATION_MS = 24 * 60 * 60 * 1000;
   const expiresAtMs = inboundTime + WINDOW_DURATION_MS;
-  const now = Date.now();
+  const now = referenceNow.getTime();
   const remainingMs = expiresAtMs - now;
   const isOpen = remainingMs > 0;
 

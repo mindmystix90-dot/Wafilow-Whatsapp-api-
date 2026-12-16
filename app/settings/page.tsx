@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, Suspense } from "react";
+import { useState, useEffect, useCallback, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import AppLayout from "@/components/AppLayout";
@@ -90,14 +90,15 @@ function SettingsContent() {
 
   // General & Webhook State
   const [verifyToken, setVerifyToken] = useState("wafilow_webhook_token_secure_9921");
-  const [appId, setAppId] = useState("3356483501181888");
+  const [appId, setAppId] = useState("");
   const [configId, setConfigId] = useState<string | null>(null);
   const [configLoaded, setConfigLoaded] = useState(false);
-  const [apiVersion, setApiVersion] = useState("v24.0");
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
 
-  const isEmbeddedSignupConfigured = Boolean(configId && configId.trim().length > 0);
+  const isEmbeddedSignupConfigured = Boolean(
+    appId && appId.trim().length > 0 && configId && configId.trim().length > 0
+  );
   const showMissingConfigError = configLoaded && !isEmbeddedSignupConfigured;
 
   // Save states
@@ -107,7 +108,10 @@ function SettingsContent() {
   const [saveSandStatus, setSaveSandStatus] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // Embedded Signup state
+  const signupInFlightRef = useRef(false);
   const [isLaunchingSignup, setIsLaunchingSignup] = useState(false);
+  const [replaceExistingArmed, setReplaceExistingArmed] = useState(false);
+  const [needsReplaceConfirmation, setNeedsReplaceConfirmation] = useState(false);
   const [signupSuccess, setSignupSuccess] = useState<string | null>(null);
   const [signupError, setSignupError] = useState<string | null>(null);
 
@@ -156,14 +160,12 @@ function SettingsContent() {
     verifyToken?: string;
     appId?: string;
     configId?: string | null;
-    apiVersion?: string;
     production?: ConnectionDetails;
     sandbox?: ConnectionDetails;
   }) => {
     if (data.verifyToken) setVerifyToken(data.verifyToken);
-    if (data.appId) setAppId(data.appId);
+    if (data.appId) setAppId(String(data.appId).trim());
     setConfigId(data.configId ? String(data.configId).trim() : null);
-    if (data.apiVersion) setApiVersion(data.apiVersion);
 
     // Populate Production
     const prod: ConnectionDetails = data.production || {
@@ -254,23 +256,31 @@ function SettingsContent() {
   }, [applyConfigData]);
 
   // Launch WhatsApp connection onboarding for Production
-  const handleLaunchEmbeddedSignup = async () => {
-    if (!isEmbeddedSignupConfigured || !configId) {
+  const handleLaunchEmbeddedSignup = async (overrideReplaceExisting?: boolean) => {
+    if (signupInFlightRef.current) {
+      return;
+    }
+
+    if (!isEmbeddedSignupConfigured || !configId || !appId) {
       setSignupError(
         "WhatsApp connection setup is currently unavailable. Please contact your workspace administrator or try again later."
       );
       return;
     }
 
+    signupInFlightRef.current = true;
     setIsLaunchingSignup(true);
     setSignupError(null);
     setSignupSuccess(null);
+    setNeedsReplaceConfirmation(false);
+
+    const shouldReplaceExisting =
+      overrideReplaceExisting === true || replaceExistingArmed;
 
     try {
       const signupResult = await launchWhatsAppSignup({
         appId,
         configId,
-        version: apiVersion,
       });
 
       if (!signupResult?.code) {
@@ -286,25 +296,33 @@ function SettingsContent() {
           phoneNumberId: signupResult.phoneNumberId,
           sessionInfo: signupResult.sessionInfo,
           event: signupResult.event,
+          replaceExisting: shouldReplaceExisting,
           environment: "production",
         }),
       });
 
       const data = await res.json();
       if (!res.ok || !data.success) {
+        if (data.code === "EXISTING_CONNECTION_CONFLICT" || data.requiresConfirmation) {
+          setNeedsReplaceConfirmation(true);
+        }
         throw new Error(data.error || "Connection Failed. Unable to finalize your WhatsApp connection.");
       }
 
+      setReplaceExistingArmed(false);
+      setNeedsReplaceConfirmation(false);
       setSignupSuccess(
-        data.isCoexistence
-          ? "WhatsApp Connected! Your WhatsApp Business Account and mobile app are synced with Wafilow."
-          : "WhatsApp Connected! Your WhatsApp Business Account is active."
+        data.message ||
+          (data.isCoexistence
+            ? "WhatsApp Business Account connected. Coexistence onboarding event recorded — mobile app & history sync will activate once Meta delivers webhook sync events (smb_message_echoes / smb_app_state_sync / history)."
+            : "WhatsApp Connected! Your WhatsApp Business Account is active.")
       );
       await loadConfigurations();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Connection Failed.";
       setSignupError(msg);
     } finally {
+      signupInFlightRef.current = false;
       setIsLaunchingSignup(false);
     }
   };
@@ -750,7 +768,7 @@ function SettingsContent() {
               <div className="flex flex-wrap items-center gap-3 mt-6 pt-5 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
-                  onClick={handleLaunchEmbeddedSignup}
+                  onClick={() => handleLaunchEmbeddedSignup()}
                   disabled={isLaunchingSignup || !isEmbeddedSignupConfigured}
                   title={
                     !isEmbeddedSignupConfigured
@@ -961,9 +979,26 @@ function SettingsContent() {
               )}
 
               {signupError && (
-                <div className="mt-4 p-4 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                  <span>{signupError}</span>
+                <div className="mt-4 p-4 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-xs flex flex-col gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>{signupError}</span>
+                  </div>
+                  {needsReplaceConfirmation && (
+                    <div className="pl-6">
+                      <button
+                        type="button"
+                        disabled={isLaunchingSignup}
+                        onClick={() => {
+                          setReplaceExistingArmed(true);
+                          handleLaunchEmbeddedSignup(true);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        Replace Existing Connection
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

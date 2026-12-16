@@ -8,6 +8,7 @@ export interface CustomerNavDefinition {
     | "dashboard"
     | "inbox"
     | "contacts"
+    | "reminders"
     | "templates"
     | "campaigns"
     | "automations"
@@ -37,6 +38,7 @@ export const CUSTOMER_NAV_ITEMS: readonly CustomerNavDefinition[] = [
   { href: "/dashboard", label: "Dashboard", section: "core", iconKey: "dashboard" },
   { href: "/inbox", label: "Live Inbox", section: "core", iconKey: "inbox" },
   { href: "/contacts", label: "Contacts", section: "core", iconKey: "contacts" },
+  { href: "/reminders", label: "Reminders", section: "core", iconKey: "reminders" },
   { href: "/templates", label: "Templates", section: "core", iconKey: "templates" },
   { href: "/campaigns", label: "Broadcasts", section: "engagement", iconKey: "campaigns" },
   { href: "/automations", label: "Automations", section: "engagement", iconKey: "automations" },

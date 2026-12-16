@@ -61,7 +61,7 @@ const REQUIRED_SCHEMA: RequiredColumnSpec[] = [
   },
   {
     table: "Message",
-    columns: ["id", "contactId", "organizationId", "mediaAssetId", "mediaId", "mediaMimeType", "mediaFileName"],
+    columns: ["id", "contactId", "organizationId", "mediaAssetId", "mediaId", "mediaUrl", "mediaMimeType", "mediaFileName"],
     migration: "20261205000000_add_media_team_invites_and_workflow_graph",
   },
   {
@@ -73,6 +73,36 @@ const REQUIRED_SCHEMA: RequiredColumnSpec[] = [
     table: "TeamInvite",
     columns: ["id", "organizationId", "email", "role", "tokenHash", "status", "expiresAt"],
     migration: "20261205000000_add_media_team_invites_and_workflow_graph",
+  },
+  {
+    table: "Contact",
+    columns: ["id", "organizationId", "phoneNumber", "leadStatus", "assignedUserId", "nextFollowUpAt", "customFields"],
+    migration: "20261216000000_add_crm_reminders_scheduled_messages",
+  },
+  {
+    table: "ContactNote",
+    columns: ["id", "organizationId", "contactId", "content"],
+    migration: "20261216000000_add_crm_reminders_scheduled_messages",
+  },
+  {
+    table: "Reminder",
+    columns: ["id", "organizationId", "title", "dueAt", "timezone", "reminderType", "deliveryMethod", "status"],
+    migration: "20261216000000_add_crm_reminders_scheduled_messages",
+  },
+  {
+    table: "ScheduledMessage",
+    columns: ["id", "organizationId", "contactId", "messageType", "scheduledAt", "status"],
+    migration: "20261216000000_add_crm_reminders_scheduled_messages",
+  },
+  {
+    table: "AutomationEnrollment",
+    columns: ["id", "organizationId", "automationId", "contactId", "status"],
+    migration: "20261216000000_add_crm_reminders_scheduled_messages",
+  },
+  {
+    table: "Notification",
+    columns: ["id", "organizationId", "title", "message", "isRead"],
+    migration: "20261216000000_add_crm_reminders_scheduled_messages",
   },
 ];
 

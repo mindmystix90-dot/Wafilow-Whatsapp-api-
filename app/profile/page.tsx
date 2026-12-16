@@ -17,7 +17,9 @@ import {
   Building,
   Sparkles,
   LogOut,
+  Phone,
 } from "lucide-react";
+import { COUNTRY_CALLING_CODES, normalizePhoneToE164 } from "@/lib/phone";
 
 interface UserProfileData {
   id: string;
@@ -25,6 +27,8 @@ interface UserProfileData {
   email: string;
   image: string | null;
   role: string;
+  phoneCountryCode?: string | null;
+  phoneNumber?: string | null;
   organizationId: string | null;
   organizationName: string;
   createdAt?: string;
@@ -36,6 +40,8 @@ export default function ProfilePage() {
 
   const [profile, setProfile] = useState<UserProfileData | null>(null);
   const [displayName, setDisplayName] = useState("");
+  const [phoneCountryCode, setPhoneCountryCode] = useState("+91");
+  const [phoneInput, setPhoneInput] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [isSavingName, setIsSavingName] = useState(false);
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
@@ -62,6 +68,12 @@ export default function ProfilePage() {
           if (!ignore && data.success && data.user) {
             setProfile(data.user);
             setDisplayName(data.user.name || "");
+            if (data.user.phoneCountryCode) {
+              setPhoneCountryCode(data.user.phoneCountryCode);
+            }
+            if (data.user.phoneNumber) {
+              setPhoneInput(data.user.phoneNumber);
+            }
           }
         }
       } catch {
@@ -201,12 +213,24 @@ export default function ProfilePage() {
     }
   };
 
-  // Save display name
+  // Save personal information (name & optional E.164 personal phone)
   const handleSaveName = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!displayName.trim()) {
       setErrorMessage("Display name cannot be empty.");
       return;
+    }
+
+    let normalizedPhonePayload: string | null = null;
+    let normalizedCountryPayload: string | null = null;
+    if (phoneInput.trim()) {
+      const norm = normalizePhoneToE164(phoneInput, phoneCountryCode);
+      if (!norm.valid) {
+        setErrorMessage(norm.error || "Please enter a valid international phone number.");
+        return;
+      }
+      normalizedPhonePayload = norm.e164;
+      normalizedCountryPayload = norm.countryCode;
     }
 
     setIsSavingName(true);
@@ -217,19 +241,34 @@ export default function ProfilePage() {
       const res = await fetch("/api/user/profile", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: displayName.trim() }),
+        body: JSON.stringify({
+          name: displayName.trim(),
+          phoneCountryCode: normalizedCountryPayload,
+          phoneNumber: normalizedPhonePayload,
+        }),
       });
 
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Failed to update profile name.");
+        throw new Error(data.error || "Failed to update profile details.");
       }
 
-      setProfile((prev) => (prev ? { ...prev, name: displayName.trim() } : null));
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              name: displayName.trim(),
+              phoneCountryCode: data.user?.phoneCountryCode ?? normalizedCountryPayload,
+              phoneNumber: data.user?.phoneNumber ?? normalizedPhonePayload,
+            }
+          : null
+      );
+      if (data.user?.phoneNumber) setPhoneInput(data.user.phoneNumber);
+      if (data.user?.phoneCountryCode) setPhoneCountryCode(data.user.phoneCountryCode);
       await updateSession({ name: displayName.trim() });
-      setSuccessMessage("Display name updated successfully.");
+      setSuccessMessage("Personal profile details updated successfully.");
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : "Error updating display name.");
+      setErrorMessage(err instanceof Error ? err.message : "Error updating profile details.");
     } finally {
       setIsSavingName(false);
     }
@@ -494,10 +533,47 @@ export default function ProfilePage() {
               </div>
             </div>
 
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                Personal Contact Phone Number (E.164)
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <select
+                  aria-label="Country calling code"
+                  value={phoneCountryCode}
+                  onChange={(e) => setPhoneCountryCode(e.target.value)}
+                  className="sm:w-52 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 tabular-nums"
+                >
+                  {COUNTRY_CALLING_CODES.map((c) => (
+                    <option key={`${c.iso2}-${c.dialCode}`} value={c.dialCode}>
+                      {c.iso2} ({c.dialCode}) — {c.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="relative flex-1">
+                  <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="tel"
+                    value={phoneInput}
+                    onChange={(e) => setPhoneInput(e.target.value)}
+                    placeholder="+919876543210"
+                    className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs sm:text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+              <span className="text-[11px] text-slate-400 mt-1 block">
+                Your personal account contact number. Connected WhatsApp Business API phone numbers are configured separately in Settings.
+              </span>
+            </div>
+
             <div className="pt-2 flex justify-end">
               <button
                 type="submit"
-                disabled={isSavingName || displayName === profile?.name}
+                disabled={
+                  isSavingName ||
+                  (displayName === profile?.name &&
+                    (phoneInput.trim() || "") === (profile?.phoneNumber || ""))
+                }
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-100 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 shadow-xs"
               >
                 {isSavingName ? (

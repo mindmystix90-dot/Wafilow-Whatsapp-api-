@@ -8,11 +8,14 @@ import { getMonthStart } from "@/lib/quota";
 import {
   clearCentralAICredential,
   getCentralAIAdminStatus,
+  saveCustomAIProviderConfig,
   setCentralAICredential,
   setGlobalAIEnabled,
   testCentralAIConnection,
+  toggleCustomAIProvider,
   updateCentralAIConfig,
   validateCentralModelSelection,
+  type ConnectionTestOverride,
 } from "@/lib/ai-engine";
 
 const adminAiPatchSchema = z.discriminatedUnion("action", [
@@ -25,23 +28,42 @@ const adminAiPatchSchema = z.discriminatedUnion("action", [
   z
     .object({
       action: z.literal("update_central_config"),
-      provider: z.enum(["gemini", "openai"]),
-      model: z.string().trim().min(1).max(80),
+      provider: z.enum(["gemini", "openai", "custom"]),
+      model: z.string().trim().min(1).max(160),
       globalMonthlySpendLimitUsd: z.number().min(0).max(1_000_000).optional(),
+      globalMonthlyRequestLimit: z.number().int().min(0).max(100_000_000).optional(),
       globalRateLimitPerMin: z.number().int().min(1).max(100_000).optional(),
     })
     .strict(),
   z
     .object({
+      action: z.literal("save_custom_provider"),
+      displayName: z.string().trim().min(1, "Provider display name is required.").max(80),
+      baseUrl: z.string().trim().min(1, "API Base URL is required.").max(512),
+      modelId: z.string().trim().min(1, "Model ID is required.").max(160),
+      organizationId: z.string().trim().max(120).optional(),
+      apiKey: z.string().trim().max(512).optional(),
+      enabled: z.boolean(),
+      setAsActive: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("toggle_custom_provider"),
+      enabled: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
       action: z.literal("set_credential"),
-      provider: z.enum(["gemini", "openai"]),
+      provider: z.enum(["gemini", "openai", "custom"]),
       apiKey: z.string().trim().min(10, "Credential must be at least 10 characters.").max(512),
     })
     .strict(),
   z
     .object({
       action: z.literal("clear_credential"),
-      provider: z.enum(["gemini", "openai"]),
+      provider: z.enum(["gemini", "openai", "custom"]),
     })
     .strict(),
   z
@@ -54,6 +76,16 @@ const adminAiPatchSchema = z.discriminatedUnion("action", [
     })
     .strict(),
 ]);
+
+const adminAiTestSchema = z
+  .object({
+    provider: z.enum(["gemini", "openai", "custom"]).optional(),
+    baseUrl: z.string().trim().max(512).optional(),
+    modelId: z.string().trim().max(160).optional(),
+    apiKey: z.string().trim().max(512).optional(),
+    organizationId: z.string().trim().max(120).optional(),
+  })
+  .strict();
 
 export async function GET() {
   try {
@@ -130,15 +162,20 @@ export async function GET() {
       string,
       { requests: number; failedRequests: number; totalTokens: number; estimatedCostUsd: number }
     >();
-    const providerTotals: Record<string, { requests: number; tokens: number; costUsd: number }> = {
-      gemini: { requests: 0, tokens: 0, costUsd: 0 },
-      openai: { requests: 0, tokens: 0, costUsd: 0 },
+    const providerTotals: Record<
+      string,
+      { requests: number; tokens: number; costUsd: number; costAvailable: boolean }
+    > = {
+      gemini: { requests: 0, tokens: 0, costUsd: 0, costAvailable: true },
+      openai: { requests: 0, tokens: 0, costUsd: 0, costAvailable: true },
+      custom: { requests: 0, tokens: 0, costUsd: 0, costAvailable: false },
     };
 
     let totalRequests = 0;
     let totalFailedRequests = 0;
     let totalTokens = 0;
     let totalEstimatedCostUsd = 0;
+    let hasUnpricedUsage = false;
 
     for (const u of monthUsages) {
       totalRequests += 1;
@@ -148,7 +185,11 @@ export async function GET() {
       totalTokens += tokens;
       totalEstimatedCostUsd += cost;
 
-      const prov = u.provider === "openai" ? "openai" : "gemini";
+      const prov =
+        u.provider === "openai" ? "openai" : u.provider === "custom" ? "custom" : "gemini";
+      if (prov === "custom") {
+        hasUnpricedUsage = true;
+      }
       providerTotals[prov].requests += 1;
       providerTotals[prov].tokens += tokens;
       providerTotals[prov].costUsd = Number((providerTotals[prov].costUsd + cost).toFixed(6));
@@ -199,6 +240,7 @@ export async function GET() {
         totalFailedRequests,
         totalTokens,
         totalEstimatedCostUsd: Number(totalEstimatedCostUsd.toFixed(6)),
+        hasUnpricedUsage,
         providerTotals,
       },
       organizations,
@@ -241,6 +283,93 @@ export async function PATCH(req: NextRequest) {
       });
     }
 
+    if (parsed.data.action === "save_custom_provider") {
+      const saveRes = await saveCustomAIProviderConfig(
+        {
+          displayName: parsed.data.displayName,
+          baseUrl: parsed.data.baseUrl,
+          modelId: parsed.data.modelId,
+          organizationId: parsed.data.organizationId,
+          apiKey: parsed.data.apiKey,
+          enabled: parsed.data.enabled,
+          setAsActive: parsed.data.setAsActive,
+        },
+        actor
+      );
+
+      await recordAuditLog({
+        actorId: admin.adminId,
+        actorEmail: admin.adminEmail,
+        action: saveRes.success
+          ? "AI_CUSTOM_PROVIDER_SAVED"
+          : "AI_CUSTOM_PROVIDER_SAVE_REJECTED",
+        targetType: "SYSTEM",
+        targetId: "ai_custom_provider",
+        details: {
+          success: saveRes.success,
+          displayName: parsed.data.displayName,
+          modelId: parsed.data.modelId,
+          enabled: saveRes.success ? parsed.data.enabled : false,
+          setAsActive: saveRes.success ? Boolean(parsed.data.setAsActive) : false,
+          errorCategory: saveRes.errorCategory || null,
+        },
+      }).catch(() => {});
+
+      if (!saveRes.success) {
+        return NextResponse.json(
+          {
+            success: false,
+            latencyMs: saveRes.latencyMs ?? 0,
+            errorCategory: saveRes.errorCategory || "invalid_configuration",
+            error: saveRes.message,
+          },
+          { status: saveRes.errorCategory === "invalid_configuration" ? 400 : 502 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        latencyMs: saveRes.latencyMs,
+        message: saveRes.message,
+        centralConfig: await getCentralAIAdminStatus(),
+      });
+    }
+
+    if (parsed.data.action === "toggle_custom_provider") {
+      const toggleRes = await toggleCustomAIProvider(parsed.data.enabled, actor);
+      await recordAuditLog({
+        actorId: admin.adminId,
+        actorEmail: admin.adminEmail,
+        action: "AI_CUSTOM_PROVIDER_TOGGLE",
+        targetType: "SYSTEM",
+        targetId: "ai_custom_provider",
+        details: {
+          requestedEnabled: parsed.data.enabled,
+          success: toggleRes.success,
+          errorCategory: toggleRes.errorCategory || null,
+        },
+      }).catch(() => {});
+
+      if (!toggleRes.success) {
+        return NextResponse.json(
+          {
+            success: false,
+            latencyMs: toggleRes.latencyMs ?? 0,
+            errorCategory: toggleRes.errorCategory || "provider_error",
+            error: toggleRes.message,
+          },
+          { status: 502 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        latencyMs: toggleRes.latencyMs,
+        message: toggleRes.message,
+        centralConfig: await getCentralAIAdminStatus(),
+      });
+    }
+
     if (parsed.data.action === "update_central_config") {
       const modelCheck = validateCentralModelSelection(
         parsed.data.provider,
@@ -253,15 +382,46 @@ export async function PATCH(req: NextRequest) {
         );
       }
 
-      const updated = await updateCentralAIConfig(
-        {
-          provider: parsed.data.provider,
-          model: modelCheck.model,
-          globalMonthlySpendLimitUsd: parsed.data.globalMonthlySpendLimitUsd,
-          globalRateLimitPerMin: parsed.data.globalRateLimitPerMin,
-        },
-        actor
-      );
+      if (parsed.data.provider === "custom") {
+        const probe = await testCentralAIConnection(
+          {},
+          { provider: "custom", modelId: modelCheck.model }
+        );
+        if (!probe.success) {
+          return NextResponse.json(
+            {
+              success: false,
+              latencyMs: probe.latencyMs,
+              errorCategory: probe.errorCategory || "provider_error",
+              error: `Custom provider connection test failed; active provider was NOT changed. ${probe.message}`,
+            },
+            { status: 502 }
+          );
+        }
+      }
+
+      let updated;
+      try {
+        updated = await updateCentralAIConfig(
+          {
+            provider: parsed.data.provider,
+            model: modelCheck.model,
+            globalMonthlySpendLimitUsd: parsed.data.globalMonthlySpendLimitUsd,
+            globalMonthlyRequestLimit: parsed.data.globalMonthlyRequestLimit,
+            globalRateLimitPerMin: parsed.data.globalRateLimitPerMin,
+          },
+          actor
+        );
+      } catch (cfgErr) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              cfgErr instanceof Error ? cfgErr.message : "Failed to update central configuration.",
+          },
+          { status: 400 }
+        );
+      }
 
       await recordAuditLog({
         actorId: admin.adminId,
@@ -273,6 +433,7 @@ export async function PATCH(req: NextRequest) {
           provider: updated.provider,
           model: updated.model,
           globalMonthlySpendLimitUsd: updated.globalMonthlySpendLimitUsd,
+          globalMonthlyRequestLimit: updated.globalMonthlyRequestLimit,
           globalRateLimitPerMin: updated.globalRateLimitPerMin,
         },
       }).catch(() => {});
@@ -410,20 +571,51 @@ export async function PATCH(req: NextRequest) {
 
 /**
  * Super Admin-only safe connection test.
+ * Accepts optional draft overrides (never persisted or returned) or tests the saved active config.
  * Returns ONLY success/failure, latencyMs, errorCategory, and safe message.
  */
-export async function POST() {
+export async function POST(req?: NextRequest) {
   try {
     const admin = await requireSuperAdmin();
-    const result = await testCentralAIConnection();
 
+    let override: ConnectionTestOverride | undefined;
+    if (req) {
+      const rawText = await req.text().catch(() => "");
+      if (rawText.trim()) {
+        let jsonBody: unknown = null;
+        try {
+          jsonBody = JSON.parse(rawText);
+        } catch {
+          return NextResponse.json(
+            { success: false, error: "Invalid JSON payload." },
+            { status: 400 }
+          );
+        }
+        const parsed = adminAiTestSchema.safeParse(jsonBody);
+        if (!parsed.success) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: parsed.error.issues[0]?.message || "Invalid connection test payload.",
+            },
+            { status: 400 }
+          );
+        }
+        override = parsed.data;
+      }
+    }
+
+    const result = await testCentralAIConnection({}, override);
+
+    // Security invariant: never include apiKey, authorization headers, or raw URLs with secrets in audit logs
     await recordAuditLog({
       actorId: admin.adminId,
       actorEmail: admin.adminEmail,
       action: "AI_CENTRAL_CONNECTION_TEST",
       targetType: "SYSTEM",
-      targetId: "ai_platform",
+      targetId: override?.provider ? `ai_platform_${override.provider}` : "ai_platform",
       details: {
+        providerTested: override?.provider || "active",
         success: result.success,
         latencyMs: result.latencyMs,
         errorCategory: result.errorCategory || null,

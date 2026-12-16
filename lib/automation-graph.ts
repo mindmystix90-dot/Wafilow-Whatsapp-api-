@@ -7,7 +7,26 @@ export type AutomationTriggerType =
   | "incoming_message"
   | "keyword"
   | "new_contact"
-  | "conversation_assigned";
+  | "contact_created"
+  | "conversation_assigned"
+  | "tag_added"
+  | "lead_status_changed"
+  | "reminder_due"
+  | "follow_up_overdue"
+  | "contact_inactive";
+
+export const VALID_AUTOMATION_TRIGGER_TYPES = new Set<string>([
+  "incoming_message",
+  "keyword",
+  "new_contact",
+  "contact_created",
+  "conversation_assigned",
+  "tag_added",
+  "lead_status_changed",
+  "reminder_due",
+  "follow_up_overdue",
+  "contact_inactive",
+]);
 
 export type AutomationStatus = "active" | "paused" | "draft";
 
@@ -29,6 +48,9 @@ export interface AutomationConditionRule {
     | "contact.name"
     | "contact.phoneNumber"
     | "contact.status"
+    | "contact.leadStatus"
+    | "contact.company"
+    | "contact.source"
     | "contact.tags"
     | "conversation.status"
     | "conversation.assignedUserId"
@@ -81,8 +103,42 @@ export type AutomationAction =
     }
   | {
       type: "update_contact_field";
-      field: "name" | "status";
+      field: "name" | "status" | "leadStatus" | "company";
       value: string;
+    }
+  | {
+      type: "update_lead_status";
+      leadStatus: "new" | "contacted" | "interested" | "follow_up" | "converted" | "lost";
+    }
+  | {
+      type: "assign_team_member";
+      assignedUserId: string | null;
+    }
+  | {
+      type: "create_reminder";
+      title: string;
+      reminderType?:
+        | "follow_up_lead"
+        | "call_customer"
+        | "send_whatsapp_message"
+        | "payment_followup"
+        | "appointment_reminder"
+        | "custom";
+      delayMinutes?: number;
+      delayHours?: number;
+      delayDays?: number;
+      deliveryMethod?: string;
+      timezone?: string;
+      description?: string;
+    }
+  | {
+      type: "add_internal_note";
+      content: string;
+    }
+  | {
+      type: "notify_assigned_agent";
+      title: string;
+      message: string;
     }
   | {
       type: "delay";
@@ -131,9 +187,14 @@ export const ALLOWLISTED_AUTOMATION_ACTION_TYPES = new Set<string>([
   "send_audio",
   "send_document",
   "assign_conversation",
+  "assign_team_member",
   "add_contact_tag",
   "remove_contact_tag",
   "update_contact_field",
+  "update_lead_status",
+  "create_reminder",
+  "add_internal_note",
+  "notify_assigned_agent",
   "delay",
   "end_workflow",
   "ai_classify",
@@ -149,6 +210,10 @@ export interface AutomationTriggerConfig {
   matchMode?: "contains" | "exact" | "starts_with";
   caseSensitive?: boolean;
   assignedUserId?: string | null;
+  tag?: string;
+  targetLeadStatus?: string;
+  reminderType?: string;
+  inactivityDays?: number;
 }
 
 export type WorkflowNodeKind = "trigger" | "condition" | "action" | "end";
@@ -336,7 +401,7 @@ export function validateWorkflowGraph(
   const triggerNode = triggers[0] || null;
   if (triggerNode) {
     const tType = triggerNode.data?.triggerType;
-    if (!tType || !["incoming_message", "keyword", "new_contact", "conversation_assigned"].includes(tType)) {
+    if (!tType || !VALID_AUTOMATION_TRIGGER_TYPES.has(tType)) {
       errors.push("Trigger node must specify a valid trigger type.");
     }
     if (tType === "keyword") {
@@ -378,6 +443,18 @@ export function validateWorkflowGraph(
       }
       if (action.type === "update_contact_field" && !action.value?.trim()) {
         errors.push(`Update contact node "${node.data?.label || node.id}" requires a field value.`);
+      }
+      if (action.type === "update_lead_status" && !action.leadStatus?.trim()) {
+        errors.push(`Lead Status node "${node.data?.label || node.id}" requires a target lead status.`);
+      }
+      if (action.type === "create_reminder" && !action.title?.trim()) {
+        errors.push(`Create Reminder node "${node.data?.label || node.id}" requires a reminder title.`);
+      }
+      if (action.type === "add_internal_note" && !action.content?.trim()) {
+        errors.push(`Internal Note node "${node.data?.label || node.id}" requires note content.`);
+      }
+      if (action.type === "notify_assigned_agent" && !action.message?.trim()) {
+        errors.push(`Notify Agent node "${node.data?.label || node.id}" requires a notification message.`);
       }
       if (action.type === "delay") {
         const secs = Number(action.seconds);
@@ -593,9 +670,20 @@ export function triggerLabel(triggerType: AutomationTriggerType): string {
     case "keyword":
       return "Keyword Match";
     case "new_contact":
-      return "New Contact";
+    case "contact_created":
+      return "Contact Created";
     case "conversation_assigned":
       return "Conversation Assigned";
+    case "tag_added":
+      return "Tag Added";
+    case "lead_status_changed":
+      return "Lead Status Changed";
+    case "reminder_due":
+      return "Reminder Due";
+    case "follow_up_overdue":
+      return "Follow-up Overdue";
+    case "contact_inactive":
+      return "Contact Inactive";
   }
 }
 
@@ -613,12 +701,22 @@ export function actionLabel(actionType: AutomationAction["type"]): string {
       return "Send Document";
     case "assign_conversation":
       return "Assign Agent";
+    case "assign_team_member":
+      return "Assign Team Member";
     case "add_contact_tag":
       return "Add Contact Tag";
     case "remove_contact_tag":
       return "Remove Contact Tag";
     case "update_contact_field":
       return "Update Contact";
+    case "update_lead_status":
+      return "Update Lead Status";
+    case "create_reminder":
+      return "Create Reminder";
+    case "add_internal_note":
+      return "Add Internal Note";
+    case "notify_assigned_agent":
+      return "Notify Assigned Agent";
     case "delay":
       return "Delay / Wait";
     case "end_workflow":

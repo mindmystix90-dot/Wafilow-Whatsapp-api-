@@ -9,11 +9,25 @@ import {
   hasAICredentialEncryptionKey,
   maskAICredential,
 } from "@/lib/ai-credentials";
+import {
+  assertPublicHostnameResolution,
+  isBlockedNetworkAddress,
+  normalizeAndValidateCustomBaseUrl,
+  validateCustomModelId,
+  type DnsLookupFn,
+} from "@/lib/ai-custom-provider";
+
+export {
+  assertPublicHostnameResolution,
+  isBlockedNetworkAddress,
+  normalizeAndValidateCustomBaseUrl,
+  validateCustomModelId,
+};
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DbClient = any;
 
-export type AIProvider = "gemini" | "openai";
+export type AIProvider = "gemini" | "openai" | "custom";
 
 export type AIFeature =
   | "chatbot"
@@ -148,12 +162,14 @@ export const DEPRECATED_AI_MODELS = new Set([
 
 export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
 export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+export const DEFAULT_CUSTOM_PROVIDER_NAME = "FreeAPI LM";
 export const MAX_AI_INPUT_CHARS = 24_000;
 export const DEFAULT_AI_TIMEOUT_MS = 20_000;
 export const DEFAULT_AI_MAX_RETRIES = 2;
 export const DEFAULT_AI_RATE_LIMIT_PER_MIN = 30;
 export const DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN = 120;
 export const DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD = 100;
+export const DEFAULT_AI_GLOBAL_MONTHLY_REQUEST_LIMIT = 50_000;
 export const DEFAULT_AI_MAX_CONCURRENCY = 5;
 
 // PlatformSetting keys (stored in existing PlatformSetting table — zero schema migration required)
@@ -162,7 +178,14 @@ export const AI_CENTRAL_PROVIDER_SETTING_KEY = "ai_central_provider";
 export const AI_CENTRAL_MODEL_SETTING_KEY = "ai_central_model";
 export const AI_CENTRAL_CREDENTIAL_GEMINI_KEY = "ai_central_credential_gemini";
 export const AI_CENTRAL_CREDENTIAL_OPENAI_KEY = "ai_central_credential_openai";
+export const AI_CENTRAL_CREDENTIAL_CUSTOM_KEY = "ai_central_credential_custom";
+export const AI_CENTRAL_CUSTOM_DISPLAY_NAME_KEY = "ai_central_custom_display_name";
+export const AI_CENTRAL_CUSTOM_BASE_URL_KEY = "ai_central_custom_base_url";
+export const AI_CENTRAL_CUSTOM_MODEL_KEY = "ai_central_custom_model_id";
+export const AI_CENTRAL_CUSTOM_ORG_ID_KEY = "ai_central_custom_org_id";
+export const AI_CENTRAL_CUSTOM_ENABLED_KEY = "ai_central_custom_enabled";
 export const AI_GLOBAL_SPEND_LIMIT_KEY = "ai_global_monthly_spend_limit_usd";
+export const AI_GLOBAL_MONTHLY_REQUEST_LIMIT_KEY = "ai_global_monthly_request_limit";
 export const AI_GLOBAL_RATE_LIMIT_KEY = "ai_global_rate_limit_per_min";
 
 export const ANTI_INJECTION_SYSTEM_DIRECTIVE = [
@@ -225,13 +248,27 @@ export interface CustomerSafeAIConfig {
   templateOutsideWindow: string;
 }
 
+export interface CustomAIProviderConfigSummary {
+  enabled: boolean;
+  displayName: string;
+  baseUrl: string;
+  chatCompletionsUrl: string;
+  modelId: string;
+  organizationId: string;
+  baseUrlValid: boolean;
+  modelValid: boolean;
+  validationError: string | null;
+}
+
 export interface CentralAIConfig {
   provider: AIProvider;
   model: string;
   modelValid: boolean;
   modelValidationError: string | null;
   globalMonthlySpendLimitUsd: number;
+  globalMonthlyRequestLimit: number;
   globalRateLimitPerMin: number;
+  customProvider: CustomAIProviderConfigSummary;
 }
 
 export type CredentialSource = "encrypted_db" | "environment" | "none";
@@ -249,9 +286,11 @@ export interface CentralAIAdminStatus {
   modelValid: boolean;
   modelValidationError: string | null;
   globalMonthlySpendLimitUsd: number;
+  globalMonthlyRequestLimit: number;
   globalRateLimitPerMin: number;
   encryptionKeyConfigured: boolean;
   credentials: Record<AIProvider, CredentialStatusSummary>;
+  customProvider: CustomAIProviderConfigSummary;
   supportedModels: AIModelSpec[];
 }
 
@@ -276,12 +315,16 @@ export interface AIProviderAdapterRequest {
   provider: AIProvider;
   model: string;
   apiKey: string;
+  baseUrl?: string;
+  organizationIdentifier?: string | null;
   systemPrompt: string;
   userPrompt: string;
   history: AIChatMessage[];
   jsonMode: boolean;
   maxOutputTokens: number;
   timeoutMs: number;
+  fetchFn?: typeof fetch;
+  dnsLookup?: DnsLookupFn;
 }
 
 export interface AIProviderAdapterResponse {
@@ -302,6 +345,7 @@ export interface AIGenerateResult {
   completionTokens: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  costAvailable: boolean;
   latencyMs: number;
   attempts: number;
   errorCode?: AIErrorCode;
@@ -313,6 +357,8 @@ export interface AIEngineDeps {
   db?: DbClient;
   env?: Record<string, string | undefined>;
   adapters?: Partial<Record<AIProvider, AIProviderAdapter>>;
+  fetchFn?: typeof fetch;
+  dnsLookup?: DnsLookupFn;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   timeoutMs?: number;
@@ -320,6 +366,7 @@ export interface AIEngineDeps {
   rateLimitPerMinute?: number;
   globalRateLimitPerMinute?: number;
   globalMonthlySpendLimitUsd?: number;
+  globalMonthlyRequestLimit?: number;
   maxConcurrency?: number;
 }
 
@@ -369,6 +416,14 @@ export function parseAIProviderStrict(raw?: string | null): AIProvider | null {
   const normalized = (raw || "").trim().toLowerCase();
   if (normalized === "openai") return "openai";
   if (normalized === "gemini" || normalized === "google") return "gemini";
+  if (
+    normalized === "custom" ||
+    normalized === "freeapi" ||
+    normalized === "freeapi_lm" ||
+    normalized === "openai_compatible"
+  ) {
+    return "custom";
+  }
   return null;
 }
 
@@ -380,11 +435,16 @@ export function normalizeAIProvider(
 }
 
 export function getDefaultModelForProvider(provider: AIProvider): string {
-  return provider === "openai" ? DEFAULT_OPENAI_MODEL : DEFAULT_GEMINI_MODEL;
+  if (provider === "openai") return DEFAULT_OPENAI_MODEL;
+  if (provider === "gemini") return DEFAULT_GEMINI_MODEL;
+  return "";
 }
 
 export function isSupportedAIModel(provider: AIProvider, modelId?: string | null): boolean {
   const trimmed = (modelId || "").trim();
+  if (provider === "custom") {
+    return validateCustomModelId(trimmed).valid;
+  }
   if (!trimmed || DEPRECATED_AI_MODELS.has(trimmed.toLowerCase())) {
     return false;
   }
@@ -396,6 +456,9 @@ export function validateCentralModelSelection(
   rawModel?: string | null
 ): { valid: boolean; model: string; error: string | null } {
   const trimmed = (rawModel || "").trim();
+  if (provider === "custom") {
+    return validateCustomModelId(trimmed);
+  }
   if (!trimmed) {
     return {
       valid: true,
@@ -420,17 +483,38 @@ export function validateCentralModelSelection(
   return { valid: true, model: trimmed, error: null };
 }
 
+export function calculateAICostEstimate(
+  provider: AIProvider,
+  model: string,
+  promptTokens: number,
+  completionTokens: number
+): { costAvailable: boolean; estimatedCostUsd: number } {
+  if (provider === "custom") {
+    return { costAvailable: false, estimatedCostUsd: 0 };
+  }
+  const spec = AI_MODEL_CATALOG.find((m) => m.id === model && m.provider === provider);
+  if (!spec) {
+    return { costAvailable: false, estimatedCostUsd: 0 };
+  }
+  const cost =
+    (Math.max(0, promptTokens) / 1_000_000) * spec.inputCostPer1MUsd +
+    (Math.max(0, completionTokens) / 1_000_000) * spec.outputCostPer1MUsd;
+  return {
+    costAvailable: true,
+    estimatedCostUsd: Number(cost.toFixed(6)),
+  };
+}
+
 export function estimateAICostUsd(
   model: string,
   promptTokens: number,
   completionTokens: number
 ): number {
   const spec = AI_MODEL_CATALOG.find((m) => m.id === model);
-  const inputRate = spec?.inputCostPer1MUsd ?? 0.15;
-  const outputRate = spec?.outputCostPer1MUsd ?? 0.6;
+  if (!spec) return 0;
   const cost =
-    (Math.max(0, promptTokens) / 1_000_000) * inputRate +
-    (Math.max(0, completionTokens) / 1_000_000) * outputRate;
+    (Math.max(0, promptTokens) / 1_000_000) * spec.inputCostPer1MUsd +
+    (Math.max(0, completionTokens) / 1_000_000) * spec.outputCostPer1MUsd;
   return Number(cost.toFixed(6));
 }
 
@@ -523,9 +607,9 @@ async function upsertPlatformSetting(
 }
 
 function getCredentialSettingKey(provider: AIProvider): string {
-  return provider === "openai"
-    ? AI_CENTRAL_CREDENTIAL_OPENAI_KEY
-    : AI_CENTRAL_CREDENTIAL_GEMINI_KEY;
+  if (provider === "openai") return AI_CENTRAL_CREDENTIAL_OPENAI_KEY;
+  if (provider === "custom") return AI_CENTRAL_CREDENTIAL_CUSTOM_KEY;
+  return AI_CENTRAL_CREDENTIAL_GEMINI_KEY;
 }
 
 /**
@@ -564,36 +648,88 @@ export async function setGlobalAIEnabled(
   return enabled;
 }
 
+function buildCustomProviderSummary(params: {
+  enabledRaw?: string | null;
+  displayNameRaw?: string | null;
+  baseUrlRaw?: string | null;
+  modelIdRaw?: string | null;
+  orgIdRaw?: string | null;
+}): CustomAIProviderConfigSummary {
+  const displayName = (params.displayNameRaw || DEFAULT_CUSTOM_PROVIDER_NAME).trim();
+  const baseUrlRaw = (params.baseUrlRaw || "").trim();
+  const modelIdRaw = (params.modelIdRaw || "").trim();
+  const organizationId = (params.orgIdRaw || "").trim();
+  const enabled = (params.enabledRaw || "false").trim().toLowerCase() === "true";
+
+  const urlCheck = baseUrlRaw
+    ? normalizeAndValidateCustomBaseUrl(baseUrlRaw)
+    : {
+        valid: false,
+        baseUrl: "",
+        chatCompletionsUrl: "",
+        hostname: "",
+        error: "API Base URL is not configured.",
+      };
+  const modelCheck = validateCustomModelId(modelIdRaw);
+
+  const validationError = !urlCheck.valid
+    ? urlCheck.error
+    : !modelCheck.valid
+    ? modelCheck.error
+    : null;
+
+  return {
+    enabled,
+    displayName: displayName || DEFAULT_CUSTOM_PROVIDER_NAME,
+    baseUrl: urlCheck.valid ? urlCheck.baseUrl : baseUrlRaw,
+    chatCompletionsUrl: urlCheck.valid ? urlCheck.chatCompletionsUrl : "",
+    modelId: modelCheck.model,
+    organizationId,
+    baseUrlValid: urlCheck.valid,
+    modelValid: modelCheck.valid,
+    validationError,
+  };
+}
+
 /**
- * Reads Wafilow's centrally controlled AI provider, model, and global limits.
+ * Reads Wafilow's centrally controlled AI provider, model, custom provider settings, and global limits.
  * Never reads or honors customer-supplied provider/model preferences.
  */
 export async function getCentralAIConfig(
   db: DbClient = prisma,
   env: Record<string, string | undefined> = process.env
 ): Promise<CentralAIConfig> {
-  const [dbProvider, dbModel, dbSpendLimit, dbRateLimit] = await Promise.all([
+  const [
+    dbProvider,
+    dbModel,
+    dbSpendLimit,
+    dbMonthlyReqLimit,
+    dbRateLimit,
+    customEnabled,
+    customDisplayName,
+    customBaseUrl,
+    customModelId,
+    customOrgId,
+  ] = await Promise.all([
     readPlatformSetting(AI_CENTRAL_PROVIDER_SETTING_KEY, db),
     readPlatformSetting(AI_CENTRAL_MODEL_SETTING_KEY, db),
     readPlatformSetting(AI_GLOBAL_SPEND_LIMIT_KEY, db),
+    readPlatformSetting(AI_GLOBAL_MONTHLY_REQUEST_LIMIT_KEY, db),
     readPlatformSetting(AI_GLOBAL_RATE_LIMIT_KEY, db),
+    readPlatformSetting(AI_CENTRAL_CUSTOM_ENABLED_KEY, db),
+    readPlatformSetting(AI_CENTRAL_CUSTOM_DISPLAY_NAME_KEY, db),
+    readPlatformSetting(AI_CENTRAL_CUSTOM_BASE_URL_KEY, db),
+    readPlatformSetting(AI_CENTRAL_CUSTOM_MODEL_KEY, db),
+    readPlatformSetting(AI_CENTRAL_CUSTOM_ORG_ID_KEY, db),
   ]);
 
-  const rawProvider = (dbProvider || env.AI_DEFAULT_PROVIDER || "gemini").trim();
-  const parsedProvider = parseAIProviderStrict(rawProvider);
-  if (!parsedProvider) {
-    return {
-      provider: "gemini",
-      model: (dbModel || env.AI_DEFAULT_MODEL || DEFAULT_GEMINI_MODEL).trim(),
-      modelValid: false,
-      modelValidationError: `Configured central provider "${rawProvider}" is not supported.`,
-      globalMonthlySpendLimitUsd: DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD,
-      globalRateLimitPerMin: DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN,
-    };
-  }
-
-  const rawModel = (dbModel ?? env.AI_DEFAULT_MODEL ?? "").trim();
-  const modelValidation = validateCentralModelSelection(parsedProvider, rawModel);
+  const customProvider = buildCustomProviderSummary({
+    enabledRaw: customEnabled,
+    displayNameRaw: customDisplayName,
+    baseUrlRaw: customBaseUrl,
+    modelIdRaw: customModelId,
+    orgIdRaw: customOrgId,
+  });
 
   const parsedSpend = Number(
     dbSpendLimit ?? env.AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD ?? DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD
@@ -603,6 +739,16 @@ export async function getCentralAIConfig(
       ? parsedSpend
       : DEFAULT_AI_GLOBAL_MONTHLY_SPEND_LIMIT_USD;
 
+  const parsedMonthlyReq = Number(
+    dbMonthlyReqLimit ??
+      env.AI_GLOBAL_MONTHLY_REQUEST_LIMIT ??
+      DEFAULT_AI_GLOBAL_MONTHLY_REQUEST_LIMIT
+  );
+  const globalMonthlyRequestLimit =
+    Number.isFinite(parsedMonthlyReq) && parsedMonthlyReq >= 0
+      ? Math.floor(parsedMonthlyReq)
+      : DEFAULT_AI_GLOBAL_MONTHLY_REQUEST_LIMIT;
+
   const parsedGlobalRate = Number(
     dbRateLimit ?? env.AI_GLOBAL_RATE_LIMIT_PER_MIN ?? DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN
   );
@@ -611,13 +757,52 @@ export async function getCentralAIConfig(
       ? Math.floor(parsedGlobalRate)
       : DEFAULT_AI_GLOBAL_RATE_LIMIT_PER_MIN;
 
+  const rawProvider = (dbProvider || env.AI_DEFAULT_PROVIDER || "gemini").trim();
+  const parsedProvider = parseAIProviderStrict(rawProvider);
+  if (!parsedProvider) {
+    return {
+      provider: "gemini",
+      model: (dbModel || env.AI_DEFAULT_MODEL || DEFAULT_GEMINI_MODEL).trim(),
+      modelValid: false,
+      modelValidationError: `Configured central provider "${rawProvider}" is not supported.`,
+      globalMonthlySpendLimitUsd,
+      globalMonthlyRequestLimit,
+      globalRateLimitPerMin,
+      customProvider,
+    };
+  }
+
+  if (parsedProvider === "custom") {
+    const effectiveModel = (customProvider.modelId || dbModel || "").trim();
+    const modelValidation = validateCentralModelSelection("custom", effectiveModel);
+    const valid = modelValidation.valid && customProvider.baseUrlValid;
+    const validationError = !customProvider.baseUrlValid
+      ? customProvider.validationError
+      : modelValidation.error;
+    return {
+      provider: "custom",
+      model: modelValidation.model,
+      modelValid: valid,
+      modelValidationError: validationError,
+      globalMonthlySpendLimitUsd,
+      globalMonthlyRequestLimit,
+      globalRateLimitPerMin,
+      customProvider,
+    };
+  }
+
+  const rawModel = (dbModel ?? env.AI_DEFAULT_MODEL ?? "").trim();
+  const modelValidation = validateCentralModelSelection(parsedProvider, rawModel);
+
   return {
     provider: parsedProvider,
     model: modelValidation.model,
     modelValid: modelValidation.valid,
     modelValidationError: modelValidation.error,
     globalMonthlySpendLimitUsd,
+    globalMonthlyRequestLimit,
     globalRateLimitPerMin,
+    customProvider,
   };
 }
 
@@ -626,6 +811,7 @@ export async function updateCentralAIConfig(
     provider: AIProvider;
     model: string;
     globalMonthlySpendLimitUsd?: number;
+    globalMonthlyRequestLimit?: number;
     globalRateLimitPerMin?: number;
   },
   updatedBy: string,
@@ -635,13 +821,35 @@ export async function updateCentralAIConfig(
   if (!provider) {
     throw new Error("Unsupported AI provider.");
   }
-  const validation = validateCentralModelSelection(provider, params.model);
-  if (!validation.valid) {
-    throw new Error(validation.error || "Unsupported AI model.");
-  }
 
-  await upsertPlatformSetting(AI_CENTRAL_PROVIDER_SETTING_KEY, provider, updatedBy, db);
-  await upsertPlatformSetting(AI_CENTRAL_MODEL_SETTING_KEY, validation.model, updatedBy, db);
+  if (provider === "custom") {
+    const current = await getCentralAIConfig(db);
+    if (!current.customProvider.enabled) {
+      throw new Error(
+        "Enable and verify the custom provider configuration before setting it as active."
+      );
+    }
+    if (!current.customProvider.baseUrlValid) {
+      throw new Error(
+        current.customProvider.validationError || "Custom provider API Base URL is invalid."
+      );
+    }
+    const modelCheck = validateCustomModelId(params.model || current.customProvider.modelId);
+    if (!modelCheck.valid) {
+      throw new Error(modelCheck.error || "Invalid custom Model ID.");
+    }
+    await upsertPlatformSetting(AI_CENTRAL_CUSTOM_MODEL_KEY, modelCheck.model, updatedBy, db);
+    await upsertPlatformSetting(AI_CENTRAL_PROVIDER_SETTING_KEY, "custom", updatedBy, db);
+    await upsertPlatformSetting(AI_CENTRAL_MODEL_SETTING_KEY, modelCheck.model, updatedBy, db);
+  } else {
+    const validation = validateCentralModelSelection(provider, params.model);
+    if (!validation.valid) {
+      throw new Error(validation.error || "Unsupported AI model.");
+    }
+
+    await upsertPlatformSetting(AI_CENTRAL_PROVIDER_SETTING_KEY, provider, updatedBy, db);
+    await upsertPlatformSetting(AI_CENTRAL_MODEL_SETTING_KEY, validation.model, updatedBy, db);
+  }
 
   if (
     params.globalMonthlySpendLimitUsd !== undefined &&
@@ -651,6 +859,19 @@ export async function updateCentralAIConfig(
     await upsertPlatformSetting(
       AI_GLOBAL_SPEND_LIMIT_KEY,
       String(Number(params.globalMonthlySpendLimitUsd.toFixed(2))),
+      updatedBy,
+      db
+    );
+  }
+
+  if (
+    params.globalMonthlyRequestLimit !== undefined &&
+    Number.isFinite(params.globalMonthlyRequestLimit) &&
+    params.globalMonthlyRequestLimit >= 0
+  ) {
+    await upsertPlatformSetting(
+      AI_GLOBAL_MONTHLY_REQUEST_LIMIT_KEY,
+      String(Math.floor(params.globalMonthlyRequestLimit)),
       updatedBy,
       db
     );
@@ -696,7 +917,11 @@ async function resolveCentralCredential(
 
   // 2. Server-side environment variable secret
   const envKey = (
-    provider === "openai" ? env.OPENAI_API_KEY || "" : env.GEMINI_API_KEY || ""
+    provider === "openai"
+      ? env.OPENAI_API_KEY || ""
+      : provider === "custom"
+      ? env.CUSTOM_AI_API_KEY || env.FREEAPI_LM_API_KEY || ""
+      : env.GEMINI_API_KEY || ""
   ).trim();
   if (envKey) {
     return {
@@ -778,11 +1003,12 @@ export async function getCentralAIAdminStatus(
   db: DbClient = prisma,
   env: Record<string, string | undefined> = process.env
 ): Promise<CentralAIAdminStatus> {
-  const [globalEnabled, central, geminiCred, openaiCred] = await Promise.all([
+  const [globalEnabled, central, geminiCred, openaiCred, customCred] = await Promise.all([
     isGlobalAIEnabled(db, env),
     getCentralAIConfig(db, env),
     resolveCentralCredential("gemini", db, env),
     resolveCentralCredential("openai", db, env),
+    resolveCentralCredential("custom", db, env),
   ]);
 
   return {
@@ -792,6 +1018,7 @@ export async function getCentralAIAdminStatus(
     modelValid: central.modelValid,
     modelValidationError: central.modelValidationError,
     globalMonthlySpendLimitUsd: central.globalMonthlySpendLimitUsd,
+    globalMonthlyRequestLimit: central.globalMonthlyRequestLimit,
     globalRateLimitPerMin: central.globalRateLimitPerMin,
     encryptionKeyConfigured: hasAICredentialEncryptionKey(env),
     credentials: {
@@ -805,7 +1032,13 @@ export async function getCentralAIAdminStatus(
         source: openaiCred.source,
         maskedIndicator: openaiCred.maskedIndicator,
       },
+      custom: {
+        configured: customCred.apiKey.length > 0,
+        source: customCred.source,
+        maskedIndicator: customCred.maskedIndicator,
+      },
     },
+    customProvider: central.customProvider,
     supportedModels: AI_MODEL_CATALOG,
   };
 }
@@ -813,7 +1046,7 @@ export async function getCentralAIAdminStatus(
 /**
  * Boolean-only customer availability check.
  * Reveals whether platform AI is currently available to serve requests —
- * NEVER exposes provider names, model IDs, or credential configuration details.
+ * NEVER exposes provider names, model IDs, endpoints, or credential configuration details.
  */
 export async function isCentralAIServiceAvailable(
   db: DbClient = prisma,
@@ -823,6 +1056,11 @@ export async function isCentralAIServiceAvailable(
   if (!globalEnabled) return false;
   const central = await getCentralAIConfig(db, env);
   if (!central.modelValid) return false;
+  if (central.provider === "custom") {
+    if (!central.customProvider.enabled || !central.customProvider.baseUrlValid) {
+      return false;
+    }
+  }
   const cred = await resolveCentralCredential(central.provider, db, env);
   return cred.apiKey.length > 0;
 }
@@ -1003,6 +1241,38 @@ export async function getGlobalMonthlyAISpendUsd(
       total += Number(r.estimatedCostUsd ?? 0);
     }
     return Number(total.toFixed(6));
+  } catch {
+    return 0;
+  }
+}
+
+export async function getGlobalMonthlyAIRequestCount(
+  db: DbClient = prisma,
+  now: Date = new Date()
+): Promise<number> {
+  if (!db?.aIUsage?.count && !db?.aIUsage?.findMany) {
+    return 0;
+  }
+  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  try {
+    if (typeof db.aIUsage.count === "function") {
+      return Number(
+        await db.aIUsage.count({
+          where: {
+            status: "success",
+            createdAt: { gte: monthStart },
+          },
+        })
+      );
+    }
+    const rows = await db.aIUsage.findMany({
+      where: {
+        status: "success",
+        createdAt: { gte: monthStart },
+      },
+      select: { id: true },
+    });
+    return rows.length;
   } catch {
     return 0;
   }
@@ -1282,6 +1552,243 @@ export const defaultOpenAIAdapter: AIProviderAdapter = async (req) => {
   };
 };
 
+function extractOpenAICompatibleContent(choiceMessage: unknown): string {
+  if (!choiceMessage || typeof choiceMessage !== "object") return "";
+  const content = (choiceMessage as { content?: unknown }).content;
+  if (typeof content === "string") {
+    return content.trim();
+  }
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
+/**
+ * Custom OpenAI-Compatible / FreeAPI LM server-side adapter.
+ * - Normalizes base URL without duplicating `/v1` or `/chat/completions`
+ * - Enforces HTTPS + SSRF hostname/IP/DNS + no-redirect policies
+ * - Uses Bearer auth purely server-side without logging sensitive headers or keys
+ */
+export const defaultCustomOpenAICompatibleAdapter: AIProviderAdapter = async (req) => {
+  const endpointCheck = normalizeAndValidateCustomBaseUrl(req.baseUrl);
+  if (!endpointCheck.valid || !endpointCheck.chatCompletionsUrl) {
+    throw new AIProviderError(
+      endpointCheck.error || "Custom AI endpoint configuration is invalid.",
+      "invalid_configuration",
+      false,
+      400
+    );
+  }
+
+  const modelCheck = validateCustomModelId(req.model);
+  if (!modelCheck.valid) {
+    throw new AIProviderError(
+      modelCheck.error || "Custom AI model identifier is invalid.",
+      "invalid_configuration",
+      false,
+      400
+    );
+  }
+
+  // Enforce DNS rebinding check on live network calls (or whenever dnsLookup is explicitly supplied)
+  if (!req.fetchFn || req.dnsLookup) {
+    try {
+      await assertPublicHostnameResolution(endpointCheck.hostname, req.dnsLookup);
+    } catch {
+      throw new AIProviderError(
+        "Custom AI endpoint resolved to a restricted network address.",
+        "invalid_configuration",
+        false,
+        400
+      );
+    }
+  }
+
+  const fetchImpl = req.fetchFn || fetch;
+  const controller = new AbortController();
+  const abortTimer = setTimeout(() => controller.abort(), req.timeoutMs);
+
+  const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+    { role: "system", content: req.systemPrompt },
+    ...req.history.map((m) => ({
+      role: m.role,
+      content: m.content,
+    })),
+    { role: "user", content: req.userPrompt },
+  ];
+
+  const cleanApiKey = String(req.apiKey || "").trim();
+  if (!cleanApiKey || /[\r\n\u0000-\u001f\u007f]/.test(cleanApiKey)) {
+    throw new AIProviderError(
+      "Central AI credential contains invalid characters.",
+      "invalid_configuration",
+      false,
+      400
+    );
+  }
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${cleanApiKey}`,
+  };
+  const orgIdentifier = String(req.organizationIdentifier || "").trim();
+  if (orgIdentifier) {
+    if (/[\r\n\u0000-\u001f\u007f]/.test(orgIdentifier)) {
+      throw new AIProviderError(
+        "Organization / project identifier contains invalid characters.",
+        "invalid_configuration",
+        false,
+        400
+      );
+    }
+    headers["OpenAI-Organization"] = orgIdentifier;
+  }
+
+  try {
+    const response = await withTimeout(
+      fetchImpl(endpointCheck.chatCompletionsUrl, {
+        method: "POST",
+        headers,
+        redirect: "manual",
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: modelCheck.model,
+          messages,
+          max_tokens: req.maxOutputTokens,
+          stream: false,
+          ...(req.jsonMode ? { response_format: { type: "json_object" } } : {}),
+        }),
+      }),
+      req.timeoutMs
+    );
+
+    // Block unsafe redirects strictly (prevents SSRF redirect chains to internal/metadata endpoints)
+    if (response.status >= 300 && response.status < 400) {
+      throw new AIProviderError(
+        "Custom AI endpoint returned an unsafe redirect, which is blocked.",
+        "invalid_configuration",
+        false,
+        400
+      );
+    }
+
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        throw new AIProviderError(
+          "Central AI credential was rejected by the upstream service.",
+          "invalid_api_key",
+          false,
+          response.status
+        );
+      }
+      if (response.status === 404) {
+        throw new AIProviderError(
+          "Configured custom AI endpoint or model was not found (404).",
+          "invalid_configuration",
+          false,
+          404
+        );
+      }
+      if (response.status === 429) {
+        throw new AIProviderError(
+          "Upstream AI rate limit reached. Please retry shortly.",
+          "rate_limited",
+          true,
+          429
+        );
+      }
+      if (response.status === 400 || response.status === 422) {
+        throw new AIProviderError(
+          "Custom AI endpoint rejected the request or model configuration.",
+          "invalid_configuration",
+          false,
+          response.status
+        );
+      }
+      throw new AIProviderError(
+        "AI service is temporarily unavailable.",
+        "provider_error",
+        response.status >= 500,
+        response.status
+      );
+    }
+
+    type OpenAICompatiblePayload = {
+      choices?: Array<{ message?: unknown; text?: unknown }>;
+      usage?: {
+        prompt_tokens?: unknown;
+        completion_tokens?: unknown;
+        total_tokens?: unknown;
+      };
+    };
+
+    let payload: OpenAICompatiblePayload | undefined;
+    try {
+      payload = (await response.json()) as OpenAICompatiblePayload;
+    } catch {
+      throw new AIProviderError(
+        "Custom AI endpoint returned an invalid JSON response.",
+        "provider_error",
+        false,
+        502
+      );
+    }
+
+    if (!payload || typeof payload !== "object") {
+      throw new AIProviderError(
+        "Custom AI endpoint returned an empty JSON response.",
+        "provider_error",
+        false,
+        502
+      );
+    }
+
+    const firstChoice = payload.choices?.[0];
+    const fromMessage = extractOpenAICompatibleContent(firstChoice?.message);
+    const fromText = typeof firstChoice?.text === "string" ? firstChoice.text.trim() : "";
+    const text = fromMessage || fromText;
+
+    const rawPromptTokens = Number(payload.usage?.prompt_tokens ?? 0);
+    const rawCompletionTokens = Number(payload.usage?.completion_tokens ?? 0);
+    const rawTotalTokens = Number(payload.usage?.total_tokens ?? 0);
+
+    const promptTokens = Number.isFinite(rawPromptTokens) && rawPromptTokens > 0 ? Math.floor(rawPromptTokens) : 0;
+    const completionTokens =
+      Number.isFinite(rawCompletionTokens) && rawCompletionTokens > 0
+        ? Math.floor(rawCompletionTokens)
+        : 0;
+    const totalTokens =
+      Number.isFinite(rawTotalTokens) && rawTotalTokens > 0
+        ? Math.floor(rawTotalTokens)
+        : promptTokens + completionTokens;
+
+    return {
+      text,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+    };
+  } catch (err) {
+    if (err instanceof AIProviderError) throw err;
+    if ((err as { name?: string } | null)?.name === "AbortError") {
+      throw new AIProviderError("AI request timed out.", "timeout", true, 504);
+    }
+    throw err;
+  } finally {
+    clearTimeout(abortTimer);
+  }
+};
+
 async function persistAIUsageRow(
   db: DbClient,
   data: {
@@ -1330,13 +1837,22 @@ async function persistAIUsageRow(
   }
 }
 
+export interface ConnectionTestOverride {
+  provider?: AIProvider;
+  baseUrl?: string;
+  modelId?: string;
+  apiKey?: string;
+  organizationId?: string | null;
+}
+
 /**
  * Super Admin-only minimal connection validation.
- * Makes a tiny test call using the centrally configured provider, model, and credential.
- * Returns ONLY success/failure, latencyMs, and a safe error category — NEVER exposes credentials or raw errors.
+ * Makes a tiny test call using the centrally configured (or draft-override) provider, endpoint, model, and credential.
+ * Returns ONLY success/failure, latencyMs, and a safe error category — NEVER exposes credentials or raw headers.
  */
 export async function testCentralAIConnection(
-  deps: AIEngineDeps = {}
+  deps: AIEngineDeps = {},
+  override?: ConnectionTestOverride
 ): Promise<{
   success: boolean;
   latencyMs: number;
@@ -1349,40 +1865,105 @@ export async function testCentralAIConnection(
   const startMs = Date.now();
 
   const central = await getCentralAIConfig(db, env);
-  if (!central.modelValid) {
-    return {
-      success: false,
-      latencyMs: Math.max(0, Date.now() - startMs),
-      errorCategory: "invalid_configuration",
-      message: central.modelValidationError || "Central model configuration is invalid.",
-    };
+  const targetProvider = override?.provider
+    ? parseAIProviderStrict(override.provider) || central.provider
+    : central.provider;
+
+  let targetModel = central.model;
+  let targetBaseUrl = central.customProvider.baseUrl;
+  let targetOrgId = central.customProvider.organizationId;
+
+  if (targetProvider === "custom") {
+    const rawBaseUrl =
+      override?.baseUrl !== undefined ? override.baseUrl : central.customProvider.baseUrl;
+    const urlCheck = normalizeAndValidateCustomBaseUrl(rawBaseUrl);
+    if (!urlCheck.valid) {
+      return {
+        success: false,
+        latencyMs: Math.max(0, Date.now() - startMs),
+        errorCategory: "invalid_configuration",
+        message: urlCheck.error || "Custom API Base URL is invalid.",
+      };
+    }
+    targetBaseUrl = urlCheck.baseUrl;
+
+    const rawModelId =
+      override?.modelId !== undefined ? override.modelId : central.customProvider.modelId;
+    const modelCheck = validateCustomModelId(rawModelId);
+    if (!modelCheck.valid) {
+      return {
+        success: false,
+        latencyMs: Math.max(0, Date.now() - startMs),
+        errorCategory: "invalid_configuration",
+        message: modelCheck.error || "Custom Model ID is invalid.",
+      };
+    }
+    targetModel = modelCheck.model;
+
+    if (override?.organizationId !== undefined) {
+      targetOrgId = String(override.organizationId || "").trim();
+    }
+  } else {
+    if (override?.modelId) {
+      const modelCheck = validateCentralModelSelection(targetProvider, override.modelId);
+      if (!modelCheck.valid) {
+        return {
+          success: false,
+          latencyMs: Math.max(0, Date.now() - startMs),
+          errorCategory: "invalid_configuration",
+          message: modelCheck.error || "Central model configuration is invalid.",
+        };
+      }
+      targetModel = modelCheck.model;
+    } else if (!override?.provider && !central.modelValid) {
+      return {
+        success: false,
+        latencyMs: Math.max(0, Date.now() - startMs),
+        errorCategory: "invalid_configuration",
+        message: central.modelValidationError || "Central model configuration is invalid.",
+      };
+    } else if (override?.provider && override.provider !== central.provider) {
+      targetModel = getDefaultModelForProvider(targetProvider);
+    }
   }
 
-  const cred = await resolveCentralCredential(central.provider, db, env);
-  if (!cred.apiKey) {
+  let effectiveApiKey = (override?.apiKey || "").trim();
+  if (!effectiveApiKey) {
+    const cred = await resolveCentralCredential(targetProvider, db, env);
+    effectiveApiKey = cred.apiKey;
+  }
+  if (!effectiveApiKey) {
     return {
       success: false,
       latencyMs: Math.max(0, Date.now() - startMs),
       errorCategory: "missing_api_key",
-      message: "No server credential is configured for the active central AI provider.",
+      message: "No server credential is configured for the selected central AI provider.",
     };
   }
 
   const adapter: AIProviderAdapter =
-    deps.adapters?.[central.provider] ||
-    (central.provider === "openai" ? defaultOpenAIAdapter : defaultGeminiAdapter);
+    deps.adapters?.[targetProvider] ||
+    (targetProvider === "custom"
+      ? defaultCustomOpenAICompatibleAdapter
+      : targetProvider === "openai"
+      ? defaultOpenAIAdapter
+      : defaultGeminiAdapter);
 
   try {
     const res = await adapter({
-      provider: central.provider,
-      model: central.model,
-      apiKey: cred.apiKey,
+      provider: targetProvider,
+      model: targetModel,
+      apiKey: effectiveApiKey,
+      baseUrl: targetProvider === "custom" ? targetBaseUrl : undefined,
+      organizationIdentifier: targetProvider === "custom" ? targetOrgId || null : undefined,
       systemPrompt: "You are a connectivity probe. Reply with exactly: OK",
       userPrompt: "Ping",
       history: [],
       jsonMode: false,
       maxOutputTokens: 16,
       timeoutMs,
+      fetchFn: deps.fetchFn,
+      dnsLookup: deps.dnsLookup,
     });
     const latencyMs = Math.max(0, Date.now() - startMs);
     if (!res.text) {
@@ -1409,13 +1990,206 @@ export async function testCentralAIConnection(
   }
 }
 
+export interface SaveCustomAIProviderInput {
+  displayName: string;
+  baseUrl: string;
+  modelId: string;
+  organizationId?: string | null;
+  apiKey?: string | null;
+  enabled: boolean;
+  setAsActive?: boolean;
+}
+
+export interface SaveCustomAIProviderResult {
+  success: boolean;
+  latencyMs?: number;
+  errorCategory?: AIErrorCode;
+  message: string;
+  config?: CentralAIConfig;
+}
+
+/**
+ * Validates, tests (when enabling or activating), encrypts credential via the
+ * central AES-256-GCM vault, and persists Custom OpenAI-Compatible / FreeAPI LM configuration.
+ * NEVER saves a failed configuration as enabled or active.
+ */
+export async function saveCustomAIProviderConfig(
+  input: SaveCustomAIProviderInput,
+  updatedBy: string,
+  deps: AIEngineDeps = {}
+): Promise<SaveCustomAIProviderResult> {
+  const db = deps.db || prisma;
+  const env = deps.env || process.env;
+
+  const displayName = String(input.displayName || "").trim();
+  if (!displayName || displayName.length > 80) {
+    return {
+      success: false,
+      errorCategory: "invalid_configuration",
+      message: "Provider display name must be between 1 and 80 characters.",
+    };
+  }
+
+  const urlCheck = normalizeAndValidateCustomBaseUrl(input.baseUrl);
+  if (!urlCheck.valid) {
+    return {
+      success: false,
+      errorCategory: "invalid_configuration",
+      message: urlCheck.error || "Custom API Base URL is invalid.",
+    };
+  }
+
+  const modelCheck = validateCustomModelId(input.modelId);
+  if (!modelCheck.valid) {
+    return {
+      success: false,
+      errorCategory: "invalid_configuration",
+      message: modelCheck.error || "Custom Model ID is invalid.",
+    };
+  }
+
+  const orgIdentifier = String(input.organizationId || "").trim();
+  if (orgIdentifier.length > 120 || /[\r\n\u0000-\u001f\u007f]/.test(orgIdentifier)) {
+    return {
+      success: false,
+      errorCategory: "invalid_configuration",
+      message: "Organization / project identifier is invalid.",
+    };
+  }
+
+  const rawNewKey = String(input.apiKey || "").trim();
+  if (rawNewKey) {
+    if (
+      rawNewKey.length < 10 ||
+      rawNewKey.length > 512 ||
+      /[\r\n\u0000-\u001f\u007f]/.test(rawNewKey)
+    ) {
+      return {
+        success: false,
+        errorCategory: "invalid_configuration",
+        message: "API credential format or length is invalid.",
+      };
+    }
+    if (!hasAICredentialEncryptionKey(env)) {
+      return {
+        success: false,
+        errorCategory: "invalid_configuration",
+        message:
+          "Cannot store encrypted credential: server encryption key (AI_CREDENTIALS_ENCRYPTION_KEY or ENCRYPTION_KEY) is not configured.",
+      };
+    }
+  }
+
+  const willActivate = Boolean(input.enabled || input.setAsActive);
+  let testLatencyMs: number | undefined;
+
+  if (willActivate) {
+    const testRes = await testCentralAIConnection(deps, {
+      provider: "custom",
+      baseUrl: urlCheck.baseUrl,
+      modelId: modelCheck.model,
+      apiKey: rawNewKey || undefined,
+      organizationId: orgIdentifier,
+    });
+    testLatencyMs = testRes.latencyMs;
+
+    if (!testRes.success) {
+      // Security & reliability invariant: NEVER save a failed configuration as active or enabled.
+      return {
+        success: false,
+        latencyMs: testRes.latencyMs,
+        errorCategory: testRes.errorCategory || "provider_error",
+        message: `Connection verification failed; configuration was NOT activated. ${testRes.message}`,
+      };
+    }
+  }
+
+  // Persist credential in existing AES-256-GCM vault if a new key was provided
+  if (rawNewKey) {
+    await setCentralAICredential("custom", rawNewKey, updatedBy, db, env);
+  }
+
+  await Promise.all([
+    upsertPlatformSetting(AI_CENTRAL_CUSTOM_DISPLAY_NAME_KEY, displayName, updatedBy, db),
+    upsertPlatformSetting(AI_CENTRAL_CUSTOM_BASE_URL_KEY, urlCheck.baseUrl, updatedBy, db),
+    upsertPlatformSetting(AI_CENTRAL_CUSTOM_MODEL_KEY, modelCheck.model, updatedBy, db),
+    upsertPlatformSetting(AI_CENTRAL_CUSTOM_ORG_ID_KEY, orgIdentifier, updatedBy, db),
+    upsertPlatformSetting(
+      AI_CENTRAL_CUSTOM_ENABLED_KEY,
+      input.enabled ? "true" : "false",
+      updatedBy,
+      db
+    ),
+  ]);
+
+  if (input.setAsActive && input.enabled) {
+    await upsertPlatformSetting(AI_CENTRAL_PROVIDER_SETTING_KEY, "custom", updatedBy, db);
+    await upsertPlatformSetting(AI_CENTRAL_MODEL_SETTING_KEY, modelCheck.model, updatedBy, db);
+  }
+
+  const config = await getCentralAIConfig(db, env);
+  return {
+    success: true,
+    latencyMs: testLatencyMs,
+    message: input.setAsActive && input.enabled
+      ? `${displayName} verified, saved, and set as active central AI provider.`
+      : input.enabled
+      ? `${displayName} verified and enabled.`
+      : `${displayName} configuration saved (disabled).`,
+    config,
+  };
+}
+
+/**
+ * Enables or disables the configured Custom OpenAI-Compatible provider.
+ * Re-verifies connection before enabling; disables immediately without failing.
+ */
+export async function toggleCustomAIProvider(
+  enabled: boolean,
+  updatedBy: string,
+  deps: AIEngineDeps = {}
+): Promise<SaveCustomAIProviderResult> {
+  const db = deps.db || prisma;
+  const env = deps.env || process.env;
+
+  if (!enabled) {
+    await upsertPlatformSetting(AI_CENTRAL_CUSTOM_ENABLED_KEY, "false", updatedBy, db);
+    const config = await getCentralAIConfig(db, env);
+    return {
+      success: true,
+      message: "Custom AI provider disabled.",
+      config,
+    };
+  }
+
+  const testRes = await testCentralAIConnection(deps, { provider: "custom" });
+  if (!testRes.success) {
+    return {
+      success: false,
+      latencyMs: testRes.latencyMs,
+      errorCategory: testRes.errorCategory || "provider_error",
+      message: `Cannot enable custom provider because connection test failed. ${testRes.message}`,
+    };
+  }
+
+  await upsertPlatformSetting(AI_CENTRAL_CUSTOM_ENABLED_KEY, "true", updatedBy, db);
+  const config = await getCentralAIConfig(db, env);
+  return {
+    success: true,
+    latencyMs: testRes.latencyMs,
+    message: "Custom AI provider verified and enabled.",
+    config,
+  };
+}
+
 /**
  * Shared centrally managed AI completion engine.
  * - Uses ONLY Wafilow's centrally configured provider, validated model, and server-side credential.
- * - Fails closed when global AI is OFF (default), org AI is OFF, config is invalid, or credentials are missing.
- * - Enforces per-org token/request quotas, global monthly spend limit, serverless DB-backed rate limits, and concurrency caps.
+ * - Fails closed when global AI is OFF (default), custom provider is OFF, org AI is OFF, config is invalid, or credentials are missing.
+ * - Enforces per-org token/request quotas, global monthly spend & request limits, serverless DB-backed rate limits, and concurrency caps.
+ * - Never silently falls back to another provider if the configured provider fails.
  * - Records successful and failed usage rows without leaking prompts or secrets into logs.
- * - Returns customer-safe results with NO provider name, model ID, or credential details.
+ * - Returns customer-safe results with NO provider name, model ID, endpoint, or credential details.
  */
 export async function generateAICompletion(
   req: AIGenerateRequest,
@@ -1437,6 +2211,7 @@ export async function generateAICompletion(
     completionTokens: 0,
     totalTokens: 0,
     estimatedCostUsd: 0,
+    costAvailable: false,
     latencyMs: 0,
     attempts: 0,
     errorCode,
@@ -1467,7 +2242,13 @@ export async function generateAICompletion(
 
   // 3. Central provider & validated model resolution (strictly server-side)
   const central = await getCentralAIConfig(db, env);
+  if (central.provider === "custom" && !central.customProvider.enabled) {
+    return failPreFlight("ai_disabled");
+  }
   if (!central.modelValid) {
+    return failPreFlight("invalid_configuration");
+  }
+  if (central.provider === "custom" && !central.customProvider.baseUrlValid) {
     return failPreFlight("invalid_configuration");
   }
   const provider = central.provider;
@@ -1481,11 +2262,20 @@ export async function generateAICompletion(
 
   const currentTime = nowFn();
 
-  // 5. Global monthly spend limit enforcement
+  // 5. Global monthly spend limit & global monthly request limit enforcement
   const globalSpendCap = deps.globalMonthlySpendLimitUsd ?? central.globalMonthlySpendLimitUsd;
   if (globalSpendCap > 0) {
     const globalSpendUsd = await getGlobalMonthlyAISpendUsd(db, currentTime);
     if (globalSpendUsd >= globalSpendCap) {
+      return failPreFlight("global_limit_exceeded");
+    }
+  }
+
+  const globalMonthlyRequestCap =
+    deps.globalMonthlyRequestLimit ?? central.globalMonthlyRequestLimit;
+  if (globalMonthlyRequestCap > 0) {
+    const globalMonthlyRequests = await getGlobalMonthlyAIRequestCount(db, currentTime);
+    if (globalMonthlyRequests >= globalMonthlyRequestCap) {
       return failPreFlight("global_limit_exceeded");
     }
   }
@@ -1527,7 +2317,11 @@ export async function generateAICompletion(
 
   const adapter: AIProviderAdapter =
     deps.adapters?.[provider] ||
-    (provider === "openai" ? defaultOpenAIAdapter : defaultGeminiAdapter);
+    (provider === "custom"
+      ? defaultCustomOpenAICompatibleAdapter
+      : provider === "openai"
+      ? defaultOpenAIAdapter
+      : defaultGeminiAdapter);
 
   const startMs = Date.now();
   let attempts = 0;
@@ -1545,19 +2339,24 @@ export async function generateAICompletion(
           provider,
           model,
           apiKey: cred.apiKey,
+          baseUrl: provider === "custom" ? central.customProvider.baseUrl : undefined,
+          organizationIdentifier:
+            provider === "custom" ? central.customProvider.organizationId || null : undefined,
           systemPrompt: `${req.systemPrompt}\n\n${ANTI_INJECTION_SYSTEM_DIRECTIVE}`,
           userPrompt: req.userPrompt,
           history,
           jsonMode: Boolean(req.jsonMode),
           maxOutputTokens: Math.min(2048, Math.max(64, req.maxOutputTokens ?? 700)),
           timeoutMs,
+          fetchFn: deps.fetchFn,
+          dnsLookup: deps.dnsLookup,
         });
 
         const latencyMs = Math.max(0, Date.now() - startMs);
         const promptTokens = Math.max(0, result.promptTokens);
         const completionTokens = Math.max(0, result.completionTokens);
         const totalTokens = Math.max(promptTokens + completionTokens, result.totalTokens);
-        const estimatedCostUsd = estimateAICostUsd(model, promptTokens, completionTokens);
+        const costInfo = calculateAICostEstimate(provider, model, promptTokens, completionTokens);
 
         const usageRecorded = await persistAIUsageRow(db, {
           organizationId: req.organizationId,
@@ -1568,7 +2367,7 @@ export async function generateAICompletion(
           promptTokens,
           completionTokens,
           totalTokens,
-          estimatedCostUsd,
+          estimatedCostUsd: costInfo.estimatedCostUsd,
           latencyMs,
           status: "success",
         });
@@ -1579,7 +2378,8 @@ export async function generateAICompletion(
           promptTokens,
           completionTokens,
           totalTokens,
-          estimatedCostUsd,
+          estimatedCostUsd: costInfo.estimatedCostUsd,
+          costAvailable: costInfo.costAvailable,
           latencyMs,
           attempts,
           usageRecorded,
@@ -1618,6 +2418,7 @@ export async function generateAICompletion(
       completionTokens: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
+      costAvailable: false,
       latencyMs,
       attempts,
       errorCode: lastClassified.code,

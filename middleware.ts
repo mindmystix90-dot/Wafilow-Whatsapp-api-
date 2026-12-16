@@ -67,6 +67,8 @@ export const config = {
     "/dashboard/:path*",
     "/inbox/:path*",
     "/contacts/:path*",
+    "/reminders",
+    "/reminders/:path*",
     "/campaigns/:path*",
     "/templates/:path*",
     "/automations/:path*",
