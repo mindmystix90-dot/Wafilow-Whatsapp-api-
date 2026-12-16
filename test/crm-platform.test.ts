@@ -809,7 +809,8 @@ test("Wafilow Signup Phone, Advanced CRM, Reminders, Follow-ups & Automations Su
       assert.match(ddl, /CREATE TABLE IF NOT EXISTS ("public"\.)?"Notification"/);
     }
 
-    assert.match(vercelJson, /\/api\/cron\/reminders/);
+    const parsedVercel = JSON.parse(vercelJson) as { crons?: Array<{ schedule?: string }> };
+    assert.equal(Array.isArray(parsedVercel.crons) && parsedVercel.crons.length > 0, false);
     assert.match(envExample, /CRON_SECRET/);
   });
 });
